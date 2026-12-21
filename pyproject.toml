@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "myagent-mcp"
+dynamic = ["version"]
+description = "Evidence-bound deterministic code intelligence exposed through MCP"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "mcp>=1.28,<2",
+  "pydantic-core==2.46.4",
+  "tree-sitter-language-pack==1.19.0",
+  "tree-sitter==0.25.2",
+  "tree-sitter-rust==0.24.2",
+  "tree-sitter-go==0.25.0",
+]
+
+[project.urls]
+Repository = "https://github.com/Zhang-xu-ri/zAgent"
+Issues = "https://github.com/Zhang-xu-ri/zAgent/issues"
+
+[project.scripts]
+myagent-mcp = "myagent_mcp.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+version = {attr = "myagent_mcp.__version__"}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
