@@ -4,7 +4,7 @@
 
 把 MyAgent MCP 接到 Claude Code、Codex 或其他支持 MCP 的编程助手。用一句业务需求开始，即使不知道文件名，也能让助手在本地项目里查找实现、比较已有做法、追踪受影响的调用方。每条源码线索都能回到具体文件和行号。
 
-[下载公开 Beta](https://github.com/Zhang-xu-ri/zAgent/releases/tag/v0.1.700b1) · [快速安装](#安装) · [接入客户端](#接入客户端) · Python 3.11+ · MCP stdio
+[下载公开 Beta](https://github.com/Zhang-xu-ri/myAgentmcp/releases/tag/v0.1.700b1) · [快速安装](#安装) · [接入客户端](#接入客户端) · Python 3.11+ · MCP stdio
 
 ## 一句需求，先弄清楚哪里该改、哪里不能动
 
@@ -24,7 +24,7 @@
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/Zhang-xu-ri/zAgent/releases) 下载 `.whl`，在下载目录打开终端。Windows CMD：
+从 [GitHub Releases](https://github.com/Zhang-xu-ri/myAgentmcp/releases) 下载 `.whl`，在下载目录打开终端。Windows CMD：
 
 ```cmd
 py -3.12 -m venv .venv
@@ -82,5 +82,5 @@ myagent-mcp client-config --client claude --workspace "D:\projects\demo"
 
 ## 反馈与开发
 
-遇到问题请在 [Issues](https://github.com/Zhang-xu-ri/zAgent/issues) 中提供版本、系统、语言、脱敏后的最小示例和预期结果。不要提交密钥或私有源码。
+遇到问题请在 [Issues](https://github.com/Zhang-xu-ri/myAgentmcp/issues) 中提供版本、系统、语言、脱敏后的最小示例和预期结果。不要提交密钥或私有源码。
 本仓库附带核心导航和接入回归测试。开发环境中运行 `python -m pip install -e . pytest`，按需安装解析器后运行 `python -m pytest -q`。

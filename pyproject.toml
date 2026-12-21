@@ -18,8 +18,8 @@ dependencies = [
 ]
 
 [project.urls]
-Repository = "https://github.com/Zhang-xu-ri/zAgent"
-Issues = "https://github.com/Zhang-xu-ri/zAgent/issues"
+Repository = "https://github.com/Zhang-xu-ri/myAgentmcp"
+Issues = "https://github.com/Zhang-xu-ri/myAgentmcp/issues"
 
 [project.scripts]
 myagent-mcp = "myagent_mcp.__main__:main"
