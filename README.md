@@ -56,14 +56,19 @@ myagent-mcp client-config --client claude --workspace "D:\projects\demo"
 
 ## 第一次使用
 
-把下面这句话发给已接入的编程助手，换成你的真实需求即可：
+接入后，直接在编程助手里描述你的需求，让助手选择合适的工具。你不需要记工具名，也不用手写参数。
 
-> 请调用 `investigate_change_packet` 分析会员九折需求。先不改代码，按“建议修改、可复用、需要回归”分组，给出文件和行号。证据不足的地方单独标出。
+> 请用 MyAgent MCP 帮我分析：会员结算打九折，但原来的退款规则不能变。先别改代码。折扣应该加在哪里？有哪些现成逻辑可以复用？改完要跑哪些测试？请给出文件和行号，查不到的地方单独说明。
 
-对应的工具参数：
+上面的配置命令在 Codex 和 Claude Code 中都将 MCP 服务命名为 `myagent`。如果配置了多个服务，想明确指定这一个，可以说“请使用 `myagent` 这个 MCP 服务”。如果你改过服务名，请用自己配置的名称。
+
+<details>
+<summary>开发者参考：直接调用工具时使用的参数</summary>
+
+例如，向 `investigate_change_packet` 传入：
 
 ```json
-{"requirement":"给会员加九折优惠，保留原有退款规则"}
+{"requirement":"会员结算打九折，保留原有退款规则"}
 ```
 
 | 场景 | 工具与读法 |
@@ -72,6 +77,8 @@ myagent-mcp client-config --client claude --workspace "D:\projects\demo"
 | 已知目标 | 同一工具改传 `changed_paths` 和 `changed_symbols`，可加 `response_detail: "focus"`。不要与 `requirement` 混用。 |
 | 想知道函数如何工作 | `source_question` 传 `question`，可附 `path` 和 `symbol`。区分源码片段与模型生成的解释。 |
 | 需要图查询 | 运行 `myagent-mcp index --workspace <项目路径>`，再用 `check` 查看状态。索引过期或不完整时，部分查询会拒答。 |
+
+</details>
 
 ## 边界与安全
 
