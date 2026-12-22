@@ -42,6 +42,8 @@ def parser_status() -> dict:
     missing = _missing_grammars(_native_library_hashes(cache))
     ready = dependency_available and set(SUPPORTED_LANGUAGES) <= available and not missing
     return {'cache': str(cache), 'ready': ready, 'dependency_available': dependency_available,
+            'scope': 'Optional JS/TS/TSX/Vue native parsers only. Python uses the built-in AST.',
+            'python_ready': True,
             'languages': {name: name in available for name in SUPPORTED_LANGUAGES},
             'required_grammars': list(_REQUIRED_GRAMMARS), 'missing_grammars': missing,
             'next': None if ready else 'myagent-mcp install-parsers'}

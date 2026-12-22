@@ -383,7 +383,19 @@ def _resource_call(fn, target, at, end, local_nodes, resolve):
 
 
 def compare(
-    packet, cite, ranked, facts, tied, entry, limit, deadline, links_for, local_nodes, addition, resolve, peer=None
+    packet,
+    cite,
+    ranked,
+    facts,
+    tied,
+    entry,
+    limit,
+    deadline,
+    links_for,
+    local_nodes,
+    addition,
+    resolve,
+    peer=None,
 ):
     """Shortlist first, then follow one hop fairly. Never choose a winner by filename."""
     best = ranked[0][0]
@@ -401,6 +413,19 @@ def compare(
         row = entry if i == 0 else None
         if not row:
             end = min(fn.end_lineno, fn.lineno + (21 if tied > 1 else 14))
+            if tied > 1:
+                # Finish a small multiline call at the boundary. Never infer
+                # its argument contract from an excerpt ending mid-call.
+                end = max(
+                    [
+                        end,
+                        *(
+                            n.end_lineno
+                            for n in local_nodes(fn)
+                            if isinstance(n, ast.Call) and n.lineno <= end < n.end_lineno <= end + 8
+                        ),
+                    ]
+                )
             row = cite(
                 "locations",
                 "ambiguous_match" if tied > 1 else "alternative_candidate",
@@ -432,7 +457,7 @@ def compare(
             if isinstance(call, ast.Call) and call.end_lineno <= visible_end
         }
 
-        def priority(target):
+        def priority(target, calls=calls, returned=returned):
             body = target[1]
             shared_type = isinstance(body, ast.ClassDef) and frequency[target] > 1
             detail = facts.get(body, {})
@@ -452,7 +477,9 @@ def compare(
             at = calls[p, body, sym]
             linked = _follow(packet, cite, p, body, sym, at, row, tied, facts, local_nodes, deadline)
             if linked and isinstance(body, ast.ClassDef):
-                use = _resource_call(fn, (p, body, sym), at, visible_end, local_nodes, lambda k: resolve(path, k))
+                use = _resource_call(
+                    fn, (p, body, sym), at, visible_end, local_nodes, lambda k, path=path: resolve(path, k)
+                )
                 if use:
                     linked["caller_operation"] = use
 

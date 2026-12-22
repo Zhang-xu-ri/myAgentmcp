@@ -568,6 +568,13 @@ CREATE TABLE IF NOT EXISTS code_index_context (
     PRIMARY KEY (context_key, ordinal)
 );
 
+CREATE TABLE IF NOT EXISTS code_file_context_cache (
+    file_path TEXT PRIMARY KEY,
+    input_digest TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS code_index_coverage (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     protocol TEXT NOT NULL,
@@ -1356,6 +1363,8 @@ class CodeIndex:
             )
 
         context_scan_start = context_cursor if resumable else 0
+        context_reused = 0
+        context_scope = (CODE_INDEX_DERIVATION_VERSION, self._javascript_path_aliases.digest, context_candidate_digest)
         for ordinal in range(context_scan_start, len(context_paths)):
             rel = context_paths[ordinal]
             _normalized, path = self.workspace.resolve(rel)
@@ -1370,9 +1379,23 @@ class CodeIndex:
                 }
             else:
                 snapshot = self.workspace.snapshot(rel)
-                payload = _javascript_context_payload(
-                    rel, decode_text(snapshot.content or b"")
-                )
+                # A new repository snapshot invalidates the queue, not unchanged
+                # per-file exports. Include the full module layout and aliases.
+                key = hashlib.sha256(json.dumps([*context_scope, rel, snapshot.sha256]).encode()).hexdigest()
+                cached = self._connection.execute(
+                    'SELECT payload, payload_sha256 FROM code_file_context_cache WHERE file_path=? AND input_digest=?',
+                    (rel, key),
+                ).fetchone()
+                if cached and hashlib.sha256(cached['payload'].encode()).hexdigest() == cached['payload_sha256']:
+                    payload = json.loads(cached['payload'])
+                    context_reused += 1
+                else:
+                    payload = _javascript_context_payload(rel, decode_text(snapshot.content or b""))
+                    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+                    self._connection.execute(
+                        'INSERT OR REPLACE INTO code_file_context_cache VALUES (?,?,?,?)',
+                        (rel, key, encoded, hashlib.sha256(encoded.encode()).hexdigest()),
+                    )
             context_payloads.append(payload)
             if resumable:
                 payload_text = json.dumps(
@@ -1823,6 +1846,7 @@ class CodeIndex:
             self._connection.commit()
         return {
             "updated": updated,
+            "context_reused": context_reused,
             "unchanged": unchanged,
             "removed": len(removed),
             "skipped": skipped,

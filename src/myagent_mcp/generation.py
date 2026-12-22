@@ -107,6 +107,100 @@ def _caller_windows(workspace, rows, sources, max_chars, deadline):
         sources.update(extra['data']['sources'])
 
 
+def complete_discovery(engine, data, max_chars, max_related, deadline):
+    """Use the same verified edit site for task-first and declaration-first completion."""
+    from .guards import StaleIndexError
+    from .response_view import _context_snippets, add_python_module_context
+    from .services import code_context
+    from .source_focus import eligible
+
+    sources = data['sources']
+    args = data['next_read']['arguments']
+    site = data['completion_site']
+    budget = max_chars - sum(len(s['text']) + 1 for s in sources.values())
+    remaining = deadline - time.monotonic()
+    if remaining < 0.15:
+        data['before_edit']['incomplete'] = True
+        return
+    result = code_context(engine, args['path'], symbol=args['symbol'], mode='source',
+                          expected_source_sha256=args['expected_source_sha256'],
+                          max_chars=max(12000, max_chars), max_related=max_related, include_tests=bool(max_related),
+                          test_question=data['intent']['requirement'], budget_seconds=min(remaining, 5.0))
+    if result.get('error'):
+        if result['error']['code'] == 'SOURCE_CHANGED':
+            raise StaleIndexError('Completion target changed', {'path': args['path']})
+        data['before_edit']['incomplete'] = True
+        return
+    raw = result['data']
+    verified = raw.get('syntax_flow', {}).get('completion_site') or {}
+    if raw.get('target_resolution') != 'unique_in_current_file' or verified.get('edit_base') != site['edit_base']:
+        data['before_edit']['incomplete'] = True
+        return
+    # Do not display a second copy of the declaration, callers or tests. Prefer
+    # local bindings and imported APIs over large class bodies in the remaining space.
+    extras = {'path': args['path'], 'target_symbol':raw['target_symbol'], 'completion_site':site,
+              'target_coverage':raw['target_coverage'], 'snippets':[]}
+    if max_related and budget >= 100:
+        add_python_module_context(engine.workspace, extras, budget)
+    primary = ('completion_import_api', 'completion_import_guard', 'adapter_input', 'referenced_module_binding', 'available_declaration')
+    candidates = _context_snippets(raw) if max_related else []
+    guard_names = {(r['file_path'], r['symbol']) for r in candidates if r['role']=='completion_import_guard'}
+    guarded_imports = {r['import_context']['line'] for r in candidates if r.get('import_context') and
+                       (r['file_path'], r['import_context'].get('imported_name')) in guard_names}
+
+    def priority(row):
+        role = row['role']
+        if (role == 'module_import' and row['line'] in guarded_imports or
+                role == 'completion_import_api' and (row['file_path'],
+                    row.get('import_context',{}).get('imported_name')) in guard_names):
+            return 0
+        if role=='completion_import_guard':
+            return 1
+        if role=='related_module_binding':
+            return 2
+        if role in primary or role=='module_import':
+            return 3
+        return 4
+
+    rows = sorted(extras['snippets'] + candidates, key=priority)
+    kept = []
+    for row in rows:
+        path = row['file_path']
+        if time.monotonic() >= deadline:
+            data['before_edit']['incomplete'] = True
+            break
+        if not eligible(path) or row['role'] in ('target', 'completion_module', 'file_setup') or row.get('receiver_context'):
+            continue
+        if any(s['file_path'] == path and s['line'] <= row['line'] and row['end_line'] <= s['end_line']
+               for s in (*sources.values(), *kept)):
+            continue
+        cost = len(row['text']) + 1
+        if cost > budget:
+            data['before_edit']['incomplete'] = True
+            continue
+        kept.append(row)
+        budget -= cost
+    additional = answer_context({'data': {'snippets': kept}, 'error': None}, engine.workspace, compact=False)
+    sources.update(additional['data']['sources'])
+    sections = {'source':{'data':{'source_ids':list(sources)}}, 'impact':{}, 'affected_tests':{}}
+    contract = generation_contract(engine.workspace, sections, raw, sources, deadline=deadline, max_chars=0)
+    contract['evidence_limits']['contract_scope'] = 'current_source_only'
+    contract['available_sources'] = [key for key,s in sources.items() if s['role'] in primary or
+                                     s['role'] in ('module_import','related_module_binding')]
+    contract['evidence_limits']['source_omissions'] |= bool(data['before_edit'].get('incomplete'))
+    guards = [key for key,s in sources.items() if s['role']=='completion_import_guard']
+    if guards:
+        contract['imported_error_branches'] = guards
+        contract['evidence_limits']['caller_error_translation_verified'] = False
+        contract['before_edit'].append('These branches belong to the imported helper. Preserve distinct error cases; '
+                                       'the caller’s public messages are not established by helper exceptions.')
+    data['generation_contract'] = contract
+    versions = {(s['file_path'],s['file_hash']) for s in sources.values()}
+    for path,expected in versions:
+        if engine.workspace.hash_file(path, allow_missing=True) != expected:
+            raise StaleIndexError('Source changed while adding completion evidence', {'path':path})
+
+
 def generation_contract(workspace, sections, raw, sources, *, deadline, max_chars):
     path, symbol = raw.get('path'), raw.get('target_symbol')
     coverage = raw.get('target_coverage') or {}

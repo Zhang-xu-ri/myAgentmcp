@@ -138,6 +138,37 @@ def _typed_adapter(packet, path, fn, catalog, deadline):
             and isinstance(node.func,ast.Name)} & _loads(peer,catalog).keys()
 
 
+def _import_guards(packet, dependency, node, imported, digest, budget, deadline):
+    """Show guards for exceptions imported alongside a candidate helper, without walking nested scopes."""
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return
+    available = {alias.name for alias in imported.names}
+    pending = list(reversed(node.body))
+    seen = set()
+    while pending and len(seen) < 3 and budget >= 100 and time.monotonic() < deadline:
+        part = pending.pop()
+        if isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        pending.extend(reversed(list(ast.iter_child_nodes(part))))
+        if not isinstance(part, ast.If) or not isinstance(part.body[-1], ast.Raise):
+            continue
+        raised = part.body[-1]
+        exc = raised.exc.func if isinstance(raised.exc, ast.Call) else raised.exc
+        if not isinstance(exc, ast.Name) or exc.id not in available or exc.id in seen:
+            continue
+        start, end = part.lineno, raised.end_lineno
+        if end-start > 9:
+            continue
+        cost = sum(len(line)+len(str(i))+3 for i,line in enumerate(packet.files[dependency][1][start-1:end],start))
+        if cost > min(600,budget,packet.remaining):
+            continue
+        before = packet.remaining
+        packet.add(dependency,start,end,role='completion_import_guard',expected_hash=digest,
+                   metadata={'symbol':node.name,'identity_unverified':True,'navigation_only':True})
+        budget -= before-packet.remaining
+        seen.add(exc.id)
+
+
 def _python_import_apis(packet, path, target, *, deadline, limit):
     """Offer unused explicit imports as candidates, never required dependencies."""
     from .python_binding_dependencies import _catalog
@@ -261,6 +292,10 @@ def _python_import_apis(packet, path, target, *, deadline, limit):
                 snippet = next(row for row in packet.snippets if row['claim_id'] == ref)
                 if snippet['end_line'] < node.end_lineno:
                     snippet['declaration_context'][0].update(body_complete=False,next=follow)
+                    if node is declaration and len(imported.names)>1:
+                        before = packet.remaining
+                        _import_guards(packet,dependency,node,imported,digest,min(1100,budget-500),deadline)
+                        budget -= before-packet.remaining
 
 
 def _value_imports(root, deadline):

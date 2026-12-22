@@ -187,6 +187,8 @@ def _index_context(engine: Engine, guard: dict[str, Any]) -> dict[str, Any]:
         }
     return {
         "coverage_complete": bool(guard.get("coverage_complete", False)),
+        **({'workspace_exclusions': list(engine.workspace.protected_patterns[4:])}
+           if len(getattr(engine.workspace, 'protected_patterns', ())) > 4 else {}),
         "freshness_scope": guard.get("freshness_scope", "workspace"),
         "languages": languages,
         "diagnostic_count": int(summary.get("diagnostic_count", 0) or 0),
@@ -197,13 +199,21 @@ def _index_context(engine: Engine, guard: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def guarded_code_intel(engine: Engine, operation: Callable[[], Any]) -> dict[str, Any]:
+def guarded_code_intel(engine: Engine, operation: Callable[[], Any], *, allow_oversize=False) -> dict[str, Any]:
     try:
         started = time.monotonic()
         with engine.code_lock:
-            guard = engine.check()
+            try:
+                guard = engine.check()
+            except StaleIndexError as exc:
+                if not allow_oversize or not exc.details.get('index_coverage', {}).get('skipped_file_count'):
+                    raise
+                guard = engine.guard.check(allow_oversize=True)
             data = operation()
             if isinstance(data, dict):
+                if guard.get('excluded_oversize'):
+                    data.update(exhaustive=False, excluded_oversize=guard['excluded_oversize'],
+                                coverage_warning='Indexed files only. Missing matches do not establish absence; resolution is within the covered subset.')
                 data.setdefault("index_context", _index_context(engine, guard))
                 # Keep the freshness contract at the top level as well as in
                 # index_context. MCP clients commonly inspect only the
@@ -567,6 +577,7 @@ def find_symbols(engine: Engine, query: str, limit: int = 50, *, mode: str = 'in
         return guarded_code_intel(
             engine,
             indexed_lookup,
+            allow_oversize=True,
         )
     if not isinstance(query, str) or (path_prefix is not None and not isinstance(path_prefix, str)):
         raise ValueError('source query and path_prefix must be strings')
@@ -636,7 +647,7 @@ def find_references(engine: Engine, symbol: str, limit: int = 100) -> dict[str, 
                     candidate_scope="Indexed receiver spellings and bounded Python member-value loads in sampled files. Inspect receiver source; these are not proven references to the requested declaration.")
         data["model_summary"] = relation_summary(data)
         return data
-    return guarded_code_intel(engine, run)
+    return guarded_code_intel(engine, run, allow_oversize=True)
 
 
 def relationships(
@@ -664,7 +675,7 @@ def relationships(
         }
         result["model_summary"] = relation_summary(result)
         return result
-    return guarded_code_intel(engine, run)
+    return guarded_code_intel(engine, run, allow_oversize=True)
 
 
 def impact(engine: Engine, symbol: str | Sequence[str]) -> dict[str, Any]:
@@ -735,7 +746,7 @@ def impact(engine: Engine, symbol: str | Sequence[str]) -> dict[str, Any]:
             "item_count": len(normalized),
             "exhaustive": False,
         }
-    return guarded_code_intel(engine, run)
+    return guarded_code_intel(engine, run, allow_oversize=True)
 
 
 def _normalize_affected_tests_request(
@@ -2238,8 +2249,10 @@ def investigate_change_packet(
     source_symbol = (_bounded_text(source_symbol, name='source_symbol')
                      if source_symbol is not None else (symbols[0] if symbols else None))
     if requirement is not None:
-        if not isinstance(requirement, str) or paths or symbols or source_path or source_symbol:
-            raise ValueError('Use requirement alone for discovery, or explicit change anchors for investigation')
+        if not isinstance(requirement, str):
+            raise ValueError('requirement must be text')
+        paths = tuple(dict.fromkeys(p for p in (source_path, *paths) if p))
+        symbols = tuple(dict.fromkeys(s for s in (source_symbol, *symbols) if s))
         requirement = _bounded_text(requirement, name='requirement', maximum=2000)
     elif not paths and not symbols:
         raise ValueError('provide changed_paths or changed_symbols')
@@ -2256,7 +2269,18 @@ def investigate_change_packet(
         from .change_discovery import discover_change
         try:
             data = discover_change(engine.workspace, requirement, max_chars, max_related, deadline,
+                                   paths=paths, symbols=symbols,
                                    runtime=getattr(getattr(engine, 'index', None), 'tree_sitter', None))
+            if data.get('next_read') and data.get('completion_site'):
+                from .generation import complete_discovery
+                from .required_preview import attach_readonly_examples
+                complete_discovery(engine, data, max_chars, max_related, deadline)
+                attach_readonly_examples(engine, data)
+            if max_related and data.get('next_read'):
+                from .prompt_references import supplement_current
+                target = data['next_read']['arguments']
+                supplement_current(engine, data, target['symbol'], target['path'], seconds=deadline-time.monotonic(),
+                                   chars=max_chars-sum(len(s['text']) for s in data['sources'].values()))
         except (StaleIndexError, OSError, PolicyError):
             return fail('SOURCE_CHANGED', 'Change evidence became unavailable; restart discovery.')
         data['elapsed_ms'] = round((time.monotonic()-started)*1000, 3)

@@ -23,6 +23,26 @@ from .guards import FreshnessGuard
 DEFAULT_PROTECTED = (".git", ".git/**", ".agent", ".agent/**")
 
 
+def source_workspace(root):
+    """Use one explicit discovery policy for the server and its index worker."""
+    workspace = Workspace(root, DEFAULT_PROTECTED)
+    config = workspace.root / '.myagentignore'
+    if not config.exists():
+        return workspace
+    relative, file = workspace.require_readable(config.name)
+    if relative != config.name or config.is_symlink() or not file.is_file() or file.stat().st_size > 32768:
+        raise ValueError('Expected a regular .myagentignore file up to 32 KiB')
+    patterns = []
+    for line in file.read_text(encoding='utf-8-sig').splitlines():
+        pattern = line.strip().replace('\\', '/').strip('/')
+        if not pattern or pattern.startswith('#'):
+            continue
+        if pattern.startswith('!') or '..' in pattern.split('/') or len(pattern) > 512 or len(patterns) >= 128:
+            raise ValueError('Use up to 128 repository-relative exclusions without negation in .myagentignore')
+        patterns.append(pattern)
+    return Workspace(root, (*DEFAULT_PROTECTED, *patterns))
+
+
 class Engine:
     """Own the long-lived read-only engine connections for one workspace."""
 
@@ -51,7 +71,7 @@ class Engine:
         self.task_lock = threading.RLock()
         self._closed = False
         self.workspace_root = Path(workspace_root).resolve()
-        self.workspace = Workspace(self.workspace_root, DEFAULT_PROTECTED)
+        self.workspace = source_workspace(self.workspace_root)
         self.code_lock = threading.RLock()
         # Current-file reads share source verification, not SQLite state. They
         # must not queue behind an unrelated multi-hop graph operation.

@@ -153,32 +153,38 @@ def _scope(workspace, path_prefix):
     return prefix, root
 
 
+def _screen_text(workspace, entry):
+    """Only for entries yielded by _paths. Never accept unchecked caller input."""
+    from myagent.workspace import decode_text
+    from myagent.windows_file_path import opened_file_path, normalized_path
+
+    path, size = entry
+    if os.name == 'nt':
+        absolute = workspace.root / path
+    else:
+        canonical, absolute = workspace.require_readable(path)
+        if canonical != path:
+            return None
+    with absolute.open('rb') as handle:
+        # Recheck the opened handle, including parent junction swaps.
+        if os.name == 'nt' and opened_file_path(handle.fileno()) != normalized_path(str(absolute)):
+            return None
+        raw = handle.read(size + 1)
+    return decode_text(raw) if len(raw) == size else None
+
+
 def _screen_entries(workspace, entries, leaf, deadline, scan, max_files, *, byte_limit=8_000_000, owner=None):
     """Screen small files in bounded batches. Only candidates need full source packets."""
     from concurrent.futures import ThreadPoolExecutor
-    from myagent.workspace import decode_text
-    from myagent.windows_file_path import opened_file_path, normalized_path
 
     def screen(entry):
         path, size = entry
         if time.monotonic() >= deadline:
             return None
         try:
-            if os.name == 'nt':
-                # _paths already excluded protected entries and reparse points.
-                # Check the opened handle before reading, including parent swaps.
-                absolute = workspace.root / path
-            else:
-                canonical, absolute = workspace.require_readable(path)
-                if canonical != path:
-                    return None
-            with absolute.open('rb') as handle:
-                if os.name == 'nt' and opened_file_path(handle.fileno()) != normalized_path(str(absolute)):
-                    return None
-                raw = handle.read(size + 1)
-            if len(raw) != size:
+            text = _screen_text(workspace, entry)
+            if text is None:
                 return None
-            text = decode_text(raw)
             folded = text.casefold()
             # A Python qualifier can come from a module path or an enclosing declaration.
             possible = not owner or not path.endswith('.py') or owner in folded or owner in path.casefold()

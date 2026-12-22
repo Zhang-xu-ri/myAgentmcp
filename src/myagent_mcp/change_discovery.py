@@ -7,7 +7,6 @@ import time
 from collections import defaultdict
 from pathlib import PurePosixPath
 
-from myagent.errors import PolicyError
 from myagent.path_classification import is_test_path
 
 from .change_candidates import (
@@ -28,7 +27,7 @@ from .code_context import SourcePacket
 from .guards import StaleIndexError
 from .model_writes import model_writes, parameter_updates, relations
 from .response_view import answer_context
-from .source_symbols import _paths
+from .source_focus import direct_assertions, focus_files, follow_imports, literal_sites
 
 _PRESERVE = r"不得|不要|不应|不能|不允许|不影响|不破坏|不改变|不复制|不修改|不改|不动|避免重复|保持|保留|兼容|禁止|\b(?:without|preserve|keep|must not|do not)\b"
 _REFERENCE = r"参考|沿用|复用|仿照|\b(?:reuse|follow|like)\b"
@@ -142,38 +141,6 @@ def _terms(parts):
     return dict(list(weights.items())[:64])
 
 
-def _scan(packet, scan, deadline):
-    for path, size in _paths(packet.workspace, packet.workspace.root, deadline, scan):
-        file = PurePosixPath(path)
-        if (
-            size > 256000
-            or file.suffix not in {".py", ".ts", ".js", ".tsx", ".jsx", ".vue"}
-            or file.name.startswith(".")
-            or file.stem.casefold() in {"settings", "secrets", "credentials"}
-            or {
-                "migrations",
-                "media",
-                "static",
-                "vendor",
-                "fixtures",
-                "logs",
-                "node_modules",
-                "settings",
-                "secrets",
-            }
-            & {s.casefold() for s in file.parts}
-        ):
-            continue
-        if len(packet.files) >= 400 or scan["bytes"] + size > 6_000_000:
-            scan["stopped_reason"] = "source_budget"
-            break
-        try:
-            packet.read(path)
-            scan["bytes"] += size
-        except (OSError, ValueError, PolicyError):
-            scan["unreadable_entries"] += 1
-
-
 def _span(node):
     return min([node.lineno, *(d.lineno for d in node.decorator_list)]), node.end_lineno
 
@@ -250,11 +217,13 @@ def _route_start(lines, line):
     return line - 1 if line > 1 and lines[line - 2].strip().startswith("#") else line
 
 
-def _catalog(packet, parts, deadline, scan, *, addition=False):
+def _catalog(packet, parts, deadline, scan, *, addition=False, paths=(), symbols=(), inventory=None, limit=0):
     definitions, routes = defaultdict(list), defaultdict(list)
     mounts = defaultdict(list)
     imports, functions, ranked, facts = {}, [], [], {}
     terms = _terms([p for p in parts if p["hint"] == "change"])
+    terms.update((s.lower(), 36) for s in symbols)
+    parse_end = time.monotonic() + (deadline - time.monotonic()) * 0.62
     numeric_issue = numeric_symptom(parts)
     preserve_identifiers = {
         t for t in _terms([p for p in parts if p["hint"] == "preserve"]) if t.isidentifier() and t.isascii()
@@ -269,17 +238,13 @@ def _catalog(packet, parts, deadline, scan, *, addition=False):
         for token in re.findall(r"\b[A-Z][A-Z_0-9]{2,}\b", part["quote"], re.ASCII)
     }
     families = {term.split("-")[0] + "-" for term in terms if "-" in term and len(term.split("-")[0]) >= 3}
-    for path, source in packet.texts.items():
-        if not path.endswith(".py") or is_test_path(path):
-            continue
-        if time.monotonic() >= deadline:
-            scan["stopped_reason"] = "time_budget"
-            break
+
+    def register(path, source):
         try:
             tree = ast.parse(source)
         except (SyntaxError, ValueError, RecursionError):
             scan["parse_errors"] += 1
-            continue
+            return
         routers = _web_bindings(tree, path, routes, mounts)
         imports[path] = defaultdict(list)
         for stmt in tree.body:
@@ -298,6 +263,14 @@ def _catalog(packet, parts, deadline, scan, *, addition=False):
                 name = node.name if parent is tree else parent.name + "." + node.name
                 definitions[name].append((path, node))
                 functions.append((path, name, node, _route(node, routers)))
+
+    for path, source in packet.texts.items():
+        if not path.endswith(".py") or is_test_path(path):
+            continue
+        if time.monotonic() >= parse_end:
+            scan["stopped_reason"] = "time_budget"
+            break
+        register(path, source)
     # Absent spellings (e.g. an alias) can lead to a dispatcher via a known sibling key.
     keys = {t for t in terms if t.isascii()}
     keys.update(t.rsplit("-", 1)[-1] for t in terms if "-" in t and len(t.rsplit("-", 1)[-1]) >= 3)
@@ -320,12 +293,12 @@ def _catalog(packet, parts, deadline, scan, *, addition=False):
     for p, _, symbol in registries:
         table_names[p].add(symbol.lower())
     if registries:
-        symbols = {symbol for _, _, symbol in registries}
+        registry_names = {symbol for _, _, symbol in registries}
         for p, mapping in imports.items():
             table_names[p].update(
                 alias.lower()
                 for alias, bindings in mapping.items()
-                if any(name in symbols for _, name in bindings)
+                if any(name in registry_names for _, name in bindings)
             )
     for path, name, node, route in functions:
         if time.monotonic() >= deadline:
@@ -438,8 +411,17 @@ def _catalog(packet, parts, deadline, scan, *, addition=False):
             "endpoint": endpoint,
         }
         priority = sum(example_terms[t] for t in matched) if explicit else 0
+        if symbols or paths:
+            named = any(s in (name, node.name) for s in symbols)
+            mentioned = any(matches(s.lower(), body) for s in symbols)
+            priority += 100000 * int(named) + 10000 * int(mentioned) + 1000 * int(path in paths)
         ranked.append(((priority, score), path, name, node, route))
     ranked = rerank(ranked, facts, addition=addition, reference=example_terms)
+    if ranked and inventory and limit and "matching_files" in scan:
+        for rank, p, _, fn, _ in ranked[: limit + 1]:
+            if rank != ranked[0][0] or time.monotonic() >= deadline:
+                break
+            follow_imports(packet, p, fn, imports[p], inventory, scan, deadline, register, _local_nodes)
     return definitions, imports, functions, routes, lookups, mounts, facts, ranked
 
 
@@ -452,6 +434,8 @@ def _resolve(path, name, definitions, imports):
         original = name
     elif len(bindings) == 1 and not any(p == path for p, _ in definitions.get(head, ())):
         stmt, symbol = bindings[0]
+        if getattr(stmt, "ambiguous_module", False):
+            return
         original = symbol + dot + tail
         suffix = stmt.module.replace(".", "/") + ".py"
         if stmt.level:
@@ -1192,7 +1176,33 @@ def _sql_peers(cite, functions, loc, fn, end, source, limit, deadline):
                 break
 
 
-def _collect(packet, data, catalog, limit, deadline, runtime):
+def _requested_completion(intent, path, name, node, definitions):
+    """A ranking win is not permission to switch the user's edit target."""
+    anchors = intent.get("anchors", {})
+    paths, symbols = anchors.get("paths"), anchors.get("symbols")
+    if (paths and path != paths[0]) or (symbols and symbols[0] not in (name, node.name)):
+        return False
+    matches = [fn for p, fn in definitions[name] if not paths or p == path]
+    if matches != [node]:
+        return False
+    for part in intent["clauses"]:
+        if part["hint"] != "change":
+            continue
+        text = part["quote"]
+        if not re.search(r"补全|实现|填充|完成|\b(?:fill|complete|implement)\b", text, re.IGNORECASE):
+            continue
+        if re.search(r"(?<![A-Za-z0-9_])" + re.escape(node.name) + r"(?![A-Za-z0-9_])", text):
+            return True
+        if symbols and re.fullmatch(
+            r"(?:请)?(?:补全|实现|填充|完成)\s*(?:这个|该|当前)?(?:函数|方法)|(?:fill|complete|implement) (?:this|the) (?:function|method)\.?",
+            text,
+            re.IGNORECASE,
+        ):
+            return True
+    return False
+
+
+def _collect(packet, data, catalog, limit, deadline, runtime, inventory):
     definitions, imports, functions, routes, lookups, mounts, facts, ranked = catalog
     scan = data["scan"]
 
@@ -1277,6 +1287,22 @@ def _collect(packet, data, catalog, limit, deadline, runtime):
     )
     if tied == 1 and not entry:
         return
+    if (
+        entry
+        and packet.snippets[0]["end_line"] >= last
+        and _requested_completion(data["intent"], path, name, node, definitions)
+    ):
+        from .source_flow import _completion_site
+
+        digest, lines = packet.files[path]
+        target = {"name": node.name, "qualified_name": name, "kind": "method" if "." in name else "function"}
+        site = _completion_site(
+            node, [s.encode("utf8") for s in lines], packet.texts[path], path, digest, target
+        )
+        if site:
+            entry.update(kind="completion_target", review_role="inspect_implementation")
+            packet.snippets[0]["role"] = "completion_target"
+            data["completion_site"] = site
     compare(
         packet,
         cite,
@@ -1323,7 +1349,11 @@ def _collect(packet, data, catalog, limit, deadline, runtime):
             and cite_pair(cite, path, pair, peer_visible=True)
         ):
             data["intent"]["parallel_implementations"] = True
-        if limit and tied > 1 and any(p.endswith((".ts", ".js", ".vue", ".jsx", ".tsx")) for p in packet.files):
+        if (
+            limit
+            and tied > 1
+            and any(p.endswith((".ts", ".js", ".vue", ".jsx", ".tsx")) for p in packet.files)
+        ):
             for (_, p, _, fn, route), row in zip(ranked[:tied], data["locations"], strict=False):
                 if not route or time.monotonic() >= deadline or packet.remaining < 500:
                     continue
@@ -1331,12 +1361,23 @@ def _collect(packet, data, catalog, limit, deadline, runtime):
                 if router:
                     prefix, start, end = router
                     witness = packet.add(p, start, end, role="candidate_router")
-                    if not witness or not any(s["claim_id"] == witness and s["end_line"] >= end for s in packet.snippets):
+                    if not witness or not any(
+                        s["claim_id"] == witness and s["end_line"] >= end for s in packet.snippets
+                    ):
                         continue
                     row["router_source_id"] = witness
                     url = prefix.rstrip("/") + "/" + url.lstrip("/")
-                collect_clients(packet, method, url, deadline, min(limit, 2), cite, runtime, data,
-                                entry_source_id=row["source_id"])
+                collect_clients(
+                    packet,
+                    method,
+                    url,
+                    deadline,
+                    min(limit, 2),
+                    cite,
+                    runtime,
+                    data,
+                    entry_source_id=row["source_id"],
+                )
         return
     if not limit:
         return
@@ -1353,7 +1394,9 @@ def _collect(packet, data, catalog, limit, deadline, runtime):
     if data["intent"]["possible_addition"]:
         _route_matches(data, routes, functions, cite, limit, deadline)
     selected = [row for row in lookups.get(node, []) if row[1] <= packet.snippets[0]["end_line"]]
+    # compare() already cites function-local imports as candidate_callee.
     links = _links(path, node, definitions, imports)
+    link_paths = dict.fromkeys(links, path)
     if selected:
         constructors = {}
         for call in _local_nodes(node):
@@ -1474,7 +1517,9 @@ def _collect(packet, data, catalog, limit, deadline, runtime):
                     node, links[target], packet.snippets[0]["end_line"], fn, callee_end, guards
                 )
                 shared.append(target)
-                links.update(_links(p, fn, definitions, imports))
+                nested = _links(p, fn, definitions, imports)
+                link_paths.update(dict.fromkeys(nested, p))
+                links.update(nested)
 
     classes = [t for t in links if isinstance(t[1], ast.ClassDef)]
     all_models = {
@@ -1540,7 +1585,7 @@ def _collect(packet, data, catalog, limit, deadline, runtime):
         ):
             shared.append(target)
             visible_models.append(target)
-    if not delegated and not route and "calculation_candidate" in entry["candidate_roles"]:
+    if not delegated and (not route or node.name.lower() in requested or name.lower() in requested):
         shared.insert(0, (path, node, name))
     users = _other_users(
         packet,
@@ -1683,7 +1728,7 @@ def _collect(packet, data, catalog, limit, deadline, runtime):
         and "." not in t[2]
     ]
     guard_calls = set()
-    for loc, body, _ in shared:
+    for loc, body, _ in [(path, node, name), *shared]:
         if isinstance(body, ast.ClassDef):
             continue
         for branch in ast.walk(body):
@@ -1734,10 +1779,10 @@ def _collect(packet, data, catalog, limit, deadline, runtime):
                         returned.add(helper)
 
     def helper_rank(t):
-        p, fn, _ = t
+        _, fn, _ = t
         return (
             t not in dependencies,
-            (p, links[t]) not in guard_calls,
+            (link_paths.get(t, path), links[t]) not in guard_calls,
             not isinstance(fn, ast.Assign),
             t not in loaders,
             t not in returned,
@@ -1774,7 +1819,7 @@ def _collect(packet, data, catalog, limit, deadline, runtime):
     for helper in chosen:
         p, fn, sym = helper
         use = helper in returned
-        cite(
+        row = cite(
             "design",
             "existing_helper",
             p,
@@ -1785,6 +1830,43 @@ def _collect(packet, data, catalog, limit, deadline, runtime):
             **({"nested_return_candidate": True} if use else {}),
             **({"injected_dependency_candidate": True} if helper in dependencies else {}),
         )
+        if row and link_paths.get(helper) == path and links[helper] <= packet.snippets[0]["end_line"]:
+            row.update(caller_source_id=entry["source_id"], called_at=links[helper])
+    if limit and inventory and "." not in name and len(definitions[name]) == 1:
+        for p, stmt, selector, _, assertion, call, start in direct_assertions(
+            packet, path, name, inventory, deadline, _local_nodes, terms, data["intent"]["requirement"]
+        ):
+            witness = packet.add(p, stmt.lineno, stmt.end_lineno, role="test_import")
+            if not witness or not any(
+                s["claim_id"] == witness and s["end_line"] >= stmt.end_lineno for s in packet.snippets
+            ):
+                break
+            example = cite(
+                "baseline_candidates",
+                "direct_test_assertion" if isinstance(assertion, ast.Assert) else "exception_check_candidate",
+                p,
+                start,
+                assertion.end_lineno,
+                at=call.lineno,
+                require_end=assertion.end_lineno,
+                import_source_id=witness,
+                symbol=name,
+                test_selector=p + "::" + selector,
+                identity_unverified=True,
+            )
+            if example:
+                snippet = next(s for s in packet.snippets if s["claim_id"] == example["source_id"])
+                snippet.setdefault("test_context", []).append(
+                    {
+                        "test_selector": example["test_selector"],
+                        "file_path": p,
+                        "line": call.lineno,
+                        "executed": False,
+                        "identity_unverified": True,
+                    }
+                )
+            if len(data["baseline_candidates"]) >= limit or packet.remaining < 100:
+                break
     if url:
         tail = re.split(r"[>}]", url)[-1].strip("/")
         if tail:
@@ -1819,6 +1901,8 @@ def _before_edit(data):
     """Project cited facts into a review order. Source ids refer to excerpts, not whole files."""
     choices = [r for r in data["locations"] if "candidate_roles" in r]
     plan = {}
+    if data["baseline_candidates"]:
+        plan["review_tests"] = [r["source_id"] for r in data["baseline_candidates"]]
     for r in data["design"]:
         if r["kind"] == "method_override_candidate":
             plan.setdefault("review_overrides", []).append(r["source_id"])
@@ -1850,7 +1934,9 @@ def _before_edit(data):
     ]
     for c in comparison:
         clients = [
-            r["source_id"] for r in data["impact"] if r.get("entry_source_id") == c["source_id"]
+            r["source_id"]
+            for r in data["impact"]
+            if r.get("entry_source_id") == c["source_id"]
             and (r["kind"] == "client_request" or r.get("basis") == "named_import_candidate")
         ]
         if clients:
@@ -1858,9 +1944,17 @@ def _before_edit(data):
     for r in data["design"]:
         if r["kind"] != "candidate_callee":
             continue
-        for role, field in (("stream_candidate", "review_streams"), ("calculation_candidate", "review_calculations")):
+        for role, field in (
+            ("stream_candidate", "review_streams"),
+            ("calculation_candidate", "review_calculations"),
+        ):
             if role in r["candidate_roles"] and r["source_id"] not in plan.get(field, ()):
                 plan.setdefault(field, []).append(r["source_id"])
+    if data["locations"] and data["locations"][0]["kind"] == "literal_use":
+        return {
+            "inspect_matches": list(dict.fromkeys(r["source_id"] for r in data["locations"])),
+            "incomplete": True,
+        }
     if not data["locations"] or data.get("top_score_ties", 0) != 1 or data["intent"].get("named_pair_scope"):
         plan["needs_location"] = True
         if data["impact"]:
@@ -1887,7 +1981,11 @@ def _before_edit(data):
                 if common:
                     plan["shared_sources"] = sorted(common)
                     if data["intent"]["possible_addition"]:
-                        operations = [r for r in data["design"] if r["source_id"] in common and r.get("caller_operation")]
+                        operations = [
+                            r
+                            for r in data["design"]
+                            if r["source_id"] in common and r.get("caller_operation")
+                        ]
                         if len(operations) == len(comparison):
                             plan["inspect_shared_resource"] = operations[0]["source_id"]
                             for r in operations:
@@ -1901,6 +1999,8 @@ def _before_edit(data):
         return plan
     entry = data["locations"][0]
     plan.update(inspect_first=entry["source_id"], entry_role=entry["review_role"])
+    if entry["kind"] == "completion_target":
+        plan["check_implementation"] = entry["source_id"]
     if "calculation_candidate" in entry["candidate_roles"] and "endpoint" not in entry["candidate_roles"]:
         plan["check_implementation"] = entry["source_id"]
     if len(comparison) > 1 or any(c["related_sources"] for c in comparison):
@@ -2059,7 +2159,9 @@ def change_prompt(data):
     )
 
 
-def discover_change(workspace, requirement, max_chars, max_related, deadline, *, runtime=None):
+def discover_change(
+    workspace, requirement, max_chars, max_related, deadline, *, runtime=None, paths=(), symbols=()
+):
     parts = _intent(requirement)
     change = " ".join(p["quote"] for p in parts if p["hint"] == "change")
     addition = bool(
@@ -2079,11 +2181,40 @@ def discover_change(workspace, requirement, max_chars, max_related, deadline, *,
         "References do not establish feature presence or absence. Only cited files rechecked.",
     }
     packet = SourcePacket(workspace, max_chars=max_chars)
-    if _terms([p for p in parts if p["hint"] == "change"]):
-        _scan(packet, scan, deadline)
-        catalog = _catalog(packet, parts, deadline, scan, addition=addition)
-        if catalog[-1]:
-            _collect(packet, data, catalog, max_related, deadline, runtime)
+    terms = _terms([p for p in parts if p["hint"] == "change"])
+    terms.update((s.rsplit(".", 1)[-1], 36) for s in symbols)
+    explicit = list(
+        dict.fromkeys(t for t in re.findall(r"[a-zA-Z_][a-zA-Z_0-9]*", change) if t.lower() in terms)
+    )
+    anchors = symbols or tuple(s for s in explicit if "_" in s or re.search("[a-z][A-Z]", s))[:8]
+    if paths or symbols:
+        data["intent"]["anchors"] = {"paths": list(paths), "symbols": list(symbols)}
+    if terms or paths:
+        now = time.monotonic()
+        inventory = focus_files(packet, scan, terms, paths, now + (deadline - now) * 0.58, anchors=anchors)
+        catalog = _catalog(
+            packet,
+            parts,
+            now + (deadline - now) * 0.85,
+            scan,
+            addition=addition,
+            paths=paths,
+            symbols=anchors,
+            inventory=inventory,
+            limit=max_related,
+        )
+        # A syntax error or an unsupported language can hide the exact target
+        # from the AST catalog. A generic symptom must not replace that source.
+        direct = catalog[-1] and catalog[-1][0][0][0] >= 10000
+        if catalog[-1] and (
+            not anchors or direct or not any(s in text for text in packet.texts.values() for s in anchors)
+        ):
+            _collect(packet, data, catalog, max_related, deadline, runtime, inventory)
+        if not data["locations"]:
+            keys = list(anchors) or explicit
+            for site in literal_sites(packet, keys, deadline, limit=max_related + 1):
+                site.update(review_role="inspect_source_match", identity_unverified=True)
+                data["locations"].append(site)
     scan["files_read"] = len(packet.files)
     if packet.alias_configurations:
         scan["client_alias_configs"] = [
@@ -2129,7 +2260,12 @@ def discover_change(workspace, requirement, max_chars, max_related, deadline, *,
         scan["stopped_reason"] = "time_budget"
     data["status"] = (
         "partial"
-        if scan["stopped_reason"] or packet.omitted or scan["parse_errors"] or scan["unreadable_entries"]
+        if scan["stopped_reason"]
+        or packet.omitted
+        or scan["parse_errors"]
+        or scan["unreadable_entries"]
+        or scan.get("imports_truncated")
+        or scan.get("ambiguous_imports")
         else "ambiguous"
         if data["intent"].get("named_pair_scope") == "alternatives"
         or (data.get("top_score_ties", 0) > 1 and data["intent"].get("named_pair_scope") != "joint")
@@ -2138,6 +2274,11 @@ def discover_change(workspace, requirement, max_chars, max_related, deadline, *,
         else "no_match"
     )
     data["before_edit"] = _before_edit(data)
-    if data.get("top_score_ties") == 1 and data["locations"] and not data["intent"].get("named_pair_scope"):
+    if (
+        data.get("top_score_ties") == 1
+        and data["locations"]
+        and data["locations"][0]["kind"] != "literal_use"
+        and not data["intent"].get("named_pair_scope")
+    ):
         data["next_read"] = _source_read(data, data["locations"][0])
     return data

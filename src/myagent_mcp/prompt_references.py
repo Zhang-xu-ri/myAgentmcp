@@ -7,6 +7,37 @@ from . import services
 from .response_view import answer_context
 
 
+def supplement_current(engine, data, symbol, path, *, seconds, chars):
+    """Optional navigation must not replace, delay behind a build, or invalidate source-only results."""
+    if not symbol or not path or seconds < 0.15 or chars < 500 or not hasattr(engine, 'guard'):
+        return
+    if not engine.code_lock.acquire(blocking=False):
+        return
+    try:
+        if engine.index_build_status()['state'] not in ('idle', 'partial', 'complete'):
+            return
+        if engine.index.index_coverage()['status'] not in ('complete', 'incomplete'):
+            return
+        packet = {'path':path,'target_symbol':symbol,'sources':dict(data['sources'])}
+        context = preload_references(engine, packet, max_sources=2, max_chars=min(3000,chars),
+                                     budget_seconds=min(seconds,0.45))
+        if context['status'] != 'bounded':
+            return
+        refs = [r for r in context['references'] if r['source_ids']]
+        if not refs:
+            return
+        for ref in refs:
+            for key in ref['source_ids']:
+                data['sources'][key] = packet['sources'][key]
+        data['indexed_navigation'] = {
+            'target':symbol, 'coverage_complete':context['index_context']['coverage_complete'],
+            'exhaustive':False, 'binding_verified':False, 'freshness_scope':'returned_source_witnesses',
+            'sites':[{k:r[k] for k in ('line','source_ids','edge_type','navigation_depth')} for r in refs],
+        }
+    finally:
+        engine.code_lock.release()
+
+
 def _navigation(engine, symbol, path, budget_seconds):
     """Scoped navigation only; emitted source witnesses are hash-checked below.
 

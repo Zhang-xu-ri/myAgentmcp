@@ -76,7 +76,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument('--probe-varargs', action='store_true', help='capture-baseline --from-tests: also execute empty and reordered pairs of observed *args on trusted HEAD')
     parser.add_argument('--probe-digits', action='store_true', help='capture-baseline --from-tests: compare return types and exceptions, adding up to 32 fullwidth-digit variants on trusted HEAD')
     parser.add_argument('--probe-options', action='store_true', help='capture-baseline or repair --auto-tests: combine field errors and try omitted options with True or zero on trusted HEAD, up to 32 additional calls')
-    parser.add_argument('--share-reference-examples', action='store_true', help='Fixed serve, repair --fixed-session or --direct-body: share bounded Python behavior examples. May contain sensitive data.')
+    parser.add_argument('--share-reference-examples', action='store_true', help='Serve or repair: share bounded Python behavior examples. May contain sensitive data.')
     parser.add_argument('--probe-objects', action='store_true', help='Repeat trusted Python factory calls and compare type, equality, identity and pickle.dumps success. With --auto-tests, also try scalar inputs for optional tuple keywords.')
     parser.add_argument('--probe-repeat', action='store_true', help='Trusted Python methods only. Repeat up to eight successes on copies and compare fields, containers, outcomes and up to eight original exceptions with HEAD. Field names and messages may be shared. Additional calls may have external effects.')
     parser.add_argument('--probe-order', action='store_true', help='repair --fixed-session --test-python: probe stable deduplication with additional permutations of explicit example values')
@@ -177,13 +177,18 @@ def main() -> None:
         _parser().error('--mypy-arg requires --mypy')
     if args.preserve_exceptions and not (from_task and (args.auto_tests or args.from_tests)):
         _parser().error('--preserve-exceptions requires Python repair with --auto-tests or --from-tests')
-    if args.reference_plan is not None and not from_task:
-        _parser().error('--reference-plan requires Python repair with --fixed-session or --direct-body')
+    read_capture = None
+    if args.command == 'serve' and args.reference_plan is not None:
+        if not (args.path and args.symbol and args.share_reference_examples) or args.allow_verification or args.checks_file:
+            _parser().error('Read-only --reference-plan requires --path --symbol --share-reference-examples without verification')
+        read_capture=(args.reference_plan,args.path,args.symbol)
+    elif args.reference_plan is not None and not from_task:
+        _parser().error('--reference-plan requires serve or Python repair with --fixed-session or --direct-body')
     if args.diagnose_first and not args.fixed_session:
         _parser().error('--diagnose-first requires repair --fixed-session')
     if args.share_test_source and not (args.fixed_session and args.path and args.path.endswith('.py')):
         _parser().error('--share-test-source requires Python repair --fixed-session')
-    if args.share_reference_examples and not (args.fixed_session or args.direct_body or (args.command == 'serve' and args.checks_file)):
+    if args.share_reference_examples and not (read_capture or args.fixed_session or args.direct_body or (args.command == 'serve' and args.checks_file)):
         _parser().error('--share-reference-examples requires fixed serve or repair --fixed-session/--direct-body')
     node_tests = args.test_node is not None
     if node_tests and (not (args.fixed_session or args.direct_body) or from_task or args.checks_file is not None
@@ -391,7 +396,7 @@ def main() -> None:
                 os.environ['MYAGENT_MCP_WIRE_MODE'] = args.wire_mode
             run_stdio(args.workspace, args.database, args.data_root, args.task_file,
                       auto_index=not args.no_auto_index and not fixed_session, fixed_session=fixed_session,
-                      share_reference_examples=args.share_reference_examples)
+                      share_reference_examples=args.share_reference_examples, read_capture=read_capture)
         except Exception as exc:
             # stdout is reserved for MCP JSON-RPC.  A startup diagnostic must
             # never corrupt the protocol stream consumed by a client.
@@ -460,7 +465,11 @@ def main() -> None:
             result = refresh(max_files=args.max_files)
         else:
             try:
-                result = {"ready": True, "guard": engine.check()}
+                guard = engine.guard.check(allow_oversize=True)
+                result = {"ready": guard['coverage_complete'], "guard": guard}
+                if guard.get('excluded_oversize'):
+                    result.update(partial_ready=True, available=['find_symbols', 'find_references', 'find_relationships', 'impact'],
+                                  excluded_oversize=guard['excluded_oversize'])
             except Exception as exc:
                 result = {
                     "ready": False,
@@ -479,6 +488,10 @@ def main() -> None:
                 exit_code = 1
             if args.command == "doctor":
                 from .parser_setup import parser_status
+                result['source_ready'] = True
+                result['workspace_exclusions'] = list(engine.workspace.protected_patterns[4:])
+                if not result['ready']:
+                    result['next'] = 'Source questions and change discovery are available now. Index only for graph queries.'
                 result["version"] = __version__
                 result["runtime"] = sys.executable
                 result["parsers"] = parser_status()

@@ -4,7 +4,9 @@
 
 把 MyAgent MCP 接到 Claude Code、Codex 或其他支持 MCP 的编程助手。用一句业务需求开始，即使不知道文件名，也能让助手在本地项目里查找实现、比较已有做法、追踪受影响的调用方。每条源码线索都能回到具体文件和行号。
 
-[下载公开 Beta](https://github.com/Zhang-xu-ri/myAgentmcp/releases/tag/v0.1.700b1) · [快速安装](#安装) · [接入客户端](#接入客户端) · Python 3.11+ · MCP stdio
+[下载公开 Beta](https://github.com/Zhang-xu-ri/myAgentmcp/releases/tag/v0.1.700b2) · [快速安装](#安装) · [接入客户端](#接入客户端) · Python 3.11+ · MCP stdio
+
+**Beta 2：不等索引，先查源码。** 已知文件、模块、函数或字段名时，直接告诉助手。例如：“用 MyAgent MCP 看一下 job_runner 里的 original_key 在什么条件下写入，给出所属函数和行号。” 如果有多个同名模块，补充相对路径更可靠。
 
 ## 一句需求，先弄清楚哪里该改、哪里不能动
 
@@ -29,17 +31,19 @@
 ```cmd
 py -3.12 -m venv .venv
 .venv\Scripts\activate.bat
-python -m pip install myagent_mcp-0.1.700b1-py3-none-any.whl
+python -m pip install --upgrade myagent_mcp-0.1.700b2-py3-none-any.whl
 myagent-mcp --version
 ```
 
-如果已经下载并解压源码，也可以在虚拟环境中进入含 `pyproject.toml` 的目录，直接安装：
+已经使用 Beta 1？在客户端配置指向的同一个 Python 环境中运行上面的升级命令，确认版本为 `0.1.700b2` 后重启 MCP 服务。无需为了源码问答重建索引。
+
+如果下载的是源码，Windows CMD 可以在解压目录运行 `scripts\install.cmd`，再用 `scripts\myagent-mcp.cmd --version` 确认安装。也可以在自己的虚拟环境中进入含 `pyproject.toml` 的目录直接安装：
 
 ```text
 python -m pip install .
 ```
 
-需要额外语言解析器时，运行 `myagent-mcp install-parsers`（需要网络）。
+Python 源码分析使用内置 AST。安装依赖需要网络或本地缓存；需要额外语言解析器时再运行 `myagent-mcp install-parsers`。可选安装 `rg` 加速大仓内容检索，没有它时使用 Python 回退。
 建议使用独立环境，避免和旧版 `myagent` 或其他项目的 Python 依赖冲突。
 
 ## 接入客户端
@@ -53,6 +57,19 @@ myagent-mcp client-config --client claude --workspace "D:\projects\demo"
 
 命令只输出配置，把对应内容合并到客户端的 MCP 配置后重新加载。保留虚拟环境，配置会引用其中的 Python。
 其他 stdio 客户端可以使用 `myagent-mcp serve --workspace "D:\projects\demo"`。这是等待客户端连接的服务，不是聊天窗口。
+
+**Trae 等使用 JSON 配置的客户端**：只查源码时可以加 `--no-auto-index` 关闭自动后台建图。请把下面两处路径换成实际安装位置和项目根目录；保存后重新加载客户端，在新会话中确认服务可用。
+
+```json
+{
+  "mcpServers": {
+    "myagent": {
+      "command": "D:/tools/.venv/Scripts/myagent-mcp.exe",
+      "args": ["serve", "--workspace", "D:/projects/demo", "--no-auto-index"]
+    }
+  }
+}
+```
 
 ## 第一次使用
 
@@ -74,15 +91,16 @@ myagent-mcp client-config --client claude --workspace "D:\projects\demo"
 | 场景 | 工具与读法 |
 | --- | --- |
 | 只有业务需求 | `investigate_change_packet` 传 `requirement`。先读 `before_edit`，用 `source_id` 查 `sources` 的文件和行号。 |
-| 已知目标 | 同一工具改传 `changed_paths` 和 `changed_symbols`，可加 `response_detail: "focus"`。不要与 `requirement` 混用。 |
+| 已知目标 | `requirement` 可搭配 `source_path`、`source_symbol`，例如 `{"requirement":"检查计费条件","source_path":"src/orders.py","source_symbol":"calculate_total"}`。仅调查已知改动时，可单独传 `changed_paths`、`changed_symbols`。 |
 | 想知道函数如何工作 | `source_question` 传 `question`，可附 `path` 和 `symbol`。区分源码片段与模型生成的解释。 |
-| 需要图查询 | 运行 `myagent-mcp index --workspace <项目路径>`，再用 `check` 查看状态。索引过期或不完整时，部分查询会拒答。 |
+| 需要图查询 | 终端运行 `myagent-mcp index --workspace <项目路径> --resume`，完成后重启服务，使用 `myagent-mcp check --workspace <项目路径>` 查看状态。仅缺超限文件时，`partial_ready` 允许查已覆盖的符号、引用、关系与影响；深度查询仍要求完整图。 |
 
 </details>
 
 ## 边界与安全
 
-- 自然语言定位以 Python 为主，部分前端请求支持关联到 TypeScript/Vue。默认最多扫描 400 个源文件、共 6 MB，单文件上限 256 KB。`ambiguous` 表示仍有多个候选，`partial` 表示证据受限。静态匹配不等于运行时调用，也不是完整影响清单。
+- 大仓需求定位先做内容筛选，再读取高相关候选；时间、文件数和字节数都有限制。`ambiguous` 表示仍有多个候选，`partial` 表示证据受限。未命中不等于不存在，静态匹配不等于运行时调用。
+- 可在待分析仓库根目录创建 UTF-8 `.myagentignore`，每行一个相对路径或模式，例如 `gateway/nginx/built/`、`*.min.js`。规则也会影响直接读取，只排除确认无须分析的文件。
 - 服务可能在工作区创建 `.agent` 数据目录。工具返回的源码可能由客户端发送给模型服务，只接入你有权分享的项目。
 - 阅读测试不等于通过测试。仅在可信项目中授权执行验证，检查命令和测试可以运行项目代码。通过指定检查不代表没有其他回归。
 - 这是试用版本，尚未证明能在所有项目中提高首稿正确率或减少耗时。

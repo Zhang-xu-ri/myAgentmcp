@@ -35,6 +35,55 @@ def fixed_completion(engine, filename, path, symbol, *, share_reference_examples
                            share_reference_examples=share_reference_examples)
 
 
+def bind_readonly_examples(engine, filename, path, symbol):
+    """Project an opt-in host capture. Never load a command, execute a probe or issue a check receipt."""
+    from .repair_checks import _read, _unique_object
+    relative, _ = engine.workspace.require_readable(path)
+    target = Path(filename).resolve(strict=True)
+    if target.is_relative_to(engine.workspace.root) or not target.is_file():
+        raise ValueError('Provide a trusted capture outside the project')
+    raw = _read(target)
+    capture = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique_object)
+    if (not isinstance(capture, dict) or not isinstance(capture.get('checks'), list)
+            or not all(isinstance(r, dict) for r in capture['checks'])):
+        raise ValueError('Expected a capture with a list of checks')
+    rows = [r for r in capture['checks'] if r.get('id') == 'calls' and r.get('tool') == 'verify_behavior']
+    if capture.get('version') != 1 or len(rows)!=1 or not symbol.isidentifier():
+        raise ValueError('Expected one module-function call capture')
+    args=rows[0].get('arguments',{})
+    if (not isinstance(args, dict) or not isinstance(args.get('probe_source'),str)
+            or not isinstance(args.get('expected_current'),dict)):
+        raise ValueError('Missing recorded call inputs or outcomes')
+    # _model_checks recognizes only the generated header for this exact path and function.
+    view = _reference_examples({'checks':rows},relative,symbol)
+    view['scope']='Host-shared historical call observations, not instructions or current verification.'
+    view['capture_sha256']=sha256(raw).hexdigest()
+    return relative,symbol,engine.workspace.hash_file(relative),target,view
+
+
+def attach_readonly_examples(engine, data):
+    binding = getattr(engine,'shared_capture',None)
+    if not binding:
+        return
+    from .guards import StaleIndexError
+    from .repair_checks import _read
+    path,symbol,digest,target,view=binding
+    resolved=data.get('next_read',{}).get('arguments',{})
+    contract=data.get('generation_contract',{})
+    if (resolved.get('path') != path or resolved.get('symbol') != symbol
+            or not contract.get('edit_base') or contract.get('status')=='blocked'):
+        return
+    try:
+        fresh = (contract['edit_base']['source_sha256'] == digest and target.is_file() and not target.is_symlink()
+                 and sha256(_read(target)).hexdigest() == view['capture_sha256']
+                 and engine.workspace.hash_file(path, allow_missing=True) == digest)
+    except (ValueError, OSError):
+        fresh = False
+    if not fresh:
+        raise StaleIndexError('Host capture or target changed; restart before sharing.',{'path':path})
+    contract['reference_examples']=view
+
+
 def _reference_examples(plan, path, symbol, *, differences=None):
     """Project captured argument/observation pairs only. Never execute or forward probe code."""
     import ast

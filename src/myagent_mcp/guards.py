@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
+
+from myagent.errors import PolicyError
 
 
 class StaleIndexError(RuntimeError):
@@ -32,6 +35,7 @@ class FreshnessGuard:
         self,
         *,
         allow_partial: bool = False,
+        allow_oversize: bool = False,
         paths: list[str] | tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         build = self.build_status() if self.build_status else None
@@ -53,7 +57,14 @@ class FreshnessGuard:
             )
         current = str(self.index.index_fingerprint())
         coverage = self.index.index_coverage()
-        if coverage.get('status') in ('not_run', 'building') or (not coverage.get('complete') and not allow_partial):
+        size_only = (
+            allow_oversize and paths is None and not coverage.get('complete')
+            and coverage.get('status') == 'incomplete' and coverage.get('skipped_file_count', 0) > 0
+            and coverage.get('deferred_file_count', 0) in (0, coverage['skipped_file_count'])
+            and not any(coverage.get(k) for k in ('budget_exhausted',
+                'priority_paths_missing', 'priority_paths_deferred'))
+        )
+        if coverage.get('status') in ('not_run', 'building') or (not coverage.get('complete') and not (allow_partial or size_only)):
             raise StaleIndexError(
                 'index is not ready; use source/patch tools or build the index before indexed queries',
                 {'reason': 'INDEX_NOT_READY', 'index_coverage': coverage, 'index_fingerprint': current,
@@ -63,12 +74,24 @@ class FreshnessGuard:
         scoped = paths is not None
         mismatches = self.index.workspace_source_mismatches(paths=paths)
         changed = {key: value for key, value in mismatches.items() if value}
+        if size_only:
+            missing = mismatches.get('added', [])
+            try:
+                ceiling = self.index.max_file_bytes
+                workspace = self.index.workspace
+                verified = (len(missing) == coverage['skipped_file_count']
+                            and all(workspace.require_readable(p)[1].stat().st_size > ceiling for p in missing))
+            except (OSError, ValueError, RuntimeError, PolicyError):
+                verified = False
+            if not verified or set(changed) != {'added'}:
+                raise StaleIndexError('The missing files are not solely current oversized exclusions',
+                                      _mismatch_sample(mismatches))
         # A partial index necessarily reports deferred files as ``added``
         # because those files are absent from the graph. Preview callers may
         # proceed with an explicit unverified-path warning; changed, removed,
         # or unreadable indexed files still fail closed.
         partial_added_only = (
-            allow_partial
+            (allow_partial or size_only)
             and not bool(coverage.get("complete"))
             and not any(mismatches.get(key) for key in ("removed", "changed", "unreadable"))
         )
@@ -90,6 +113,8 @@ class FreshnessGuard:
                 },
             )
         return {
+            **({'excluded_oversize': {'count': len(missing), 'sample': missing[:5],
+                 'max_file_bytes': ceiling}} if size_only else {}),
             "index_fingerprint": current,
             "index_coverage": coverage,
             "workspace_source_mismatches": mismatches,

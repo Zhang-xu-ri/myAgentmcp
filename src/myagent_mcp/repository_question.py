@@ -77,6 +77,26 @@ def _question_paths(engine, question):
                       'omitted_paths': max(0, len(paths)-4)}
 
 
+def _field_module(workspace, question, deadline):
+    """Resolve a named Python module only after a complete, unambiguous path scan."""
+    match = re.search(r'(?<![\w./])`?([A-Za-z_]\w*)`?\s*(?:模块\s*)?(?:里的?|中的?|的)\s*`?([A-Za-z_]\w*)`?',
+                      question, re.ASCII)
+    if not match or match[1] == match[2]:
+        return None
+    from .source_focus import eligible
+    from .source_symbols import _paths
+    scan = {'entries_seen': 0, 'unreadable_entries': 0, 'stopped_reason': None}
+    filename = match[1] + '.py'
+    candidate = None
+    for path, _ in _paths(workspace, workspace.root, deadline, scan):
+        if Path(path).name == filename and eligible(path):
+            if candidate is not None:
+                return None
+            candidate = path
+    if candidate and not scan['stopped_reason'] and not scan['unreadable_entries']:
+        return candidate, match[2]
+
+
 def _initial_discovery(engine, question, path, symbol=None, *, paths=(), declaration_scan=False, python_hits=None,
                        budget_seconds=5):
     # Use a literal spelling supplied by the user, not a guessed semantic
@@ -90,6 +110,20 @@ def _initial_discovery(engine, question, path, symbol=None, *, paths=(), declara
             start, end = match.span(1)
             identifiers[start:end] = ' ' * (end-start)
     masked = ''.join(identifiers)
+    if question and not (path or paths or symbol or declaration_scan or _source_mentions(question)):
+        started = time.monotonic()
+        target = _field_module(engine.workspace, masked, started + min(1.2, budget_seconds * 0.4))
+        if target:
+            from .source_focus import field_evidence
+            module, field = target
+            try:
+                content = field_evidence(engine.workspace, [field], [module], started + budget_seconds,
+                    inspect_fields=True, prefer_writes=bool(re.search(r'赋值|写入|更新', masked)))
+            except (PolicyError, OSError, ValueError):
+                content = None
+            if content and content.get('field_syntax'):
+                return content
+        budget_seconds = max(0.1, budget_seconds - (time.monotonic() - started))
     def call_spelling(match):
         # Literal name(...) syntax, not natural-language intent or binding.
         # Exclude Go slice conversions and path tails such as []byte(...).
@@ -111,9 +145,38 @@ def _initial_discovery(engine, question, path, symbol=None, *, paths=(), declara
     # it just as for literal question names; preserve all ambiguous results.
     hint = symbol.strip() if symbol is not None else ''
     queries = list(dict.fromkeys(([hint] if hint and len(hint) <= 120 else []) + literal_names))[:4]
+    field_question = path and path.endswith('.py') and not paths and not declaration_scan and re.search(
+        r'条件|字段|赋值|写入|读取|传入|取值|更新|\b(?:field|assigned|assignment|written|writes?|set|passed)\b',
+        masked, re.IGNORECASE)
+    if field_question:
+        # A single-word field can be a real identifier, even without snake/camel case.
+        chinese = re.search('[一-鿿]', masked)
+        plain = [m[1] for m in _IDENTIFIER.finditer(masked) if len(m[1]) <= 100 and
+                 m[1].isidentifier() and m[1].casefold() not in _TOOL_WORDS and
+                 (chinese or masked[max(0, m.start()-1):m.start()] == '`'
+                  or re.search(r'\b(?:field|is|was)\s+$',masked[max(0,m.start()-32):m.start()],re.IGNORECASE))]
+        queries = list(dict.fromkeys([*queries, *plain]))[:8]
     if not queries:
         return None
     query = queries[0]
+    if path and not paths and not declaration_scan and question:
+        from .source_focus import eligible, field_evidence
+
+        # A module name can qualify every declaration. Search the other named
+        # fields in the actual file before falling back to declaration navigation.
+        writes = re.search(r'赋值|写入|更新|\b(?:assigned|assignment|written|writes?|set)\b', masked, re.IGNORECASE)
+        qualified_field = writes or re.search(r'字段|条件|\bfield\b', masked, re.IGNORECASE)
+        fields = [q for q in queries if q != Path(path).stem and
+                  ((q.isidentifier() and ('_' in q or field_question)) or
+                   (field_question and qualified_field and all(s.isidentifier() for s in q.split('.'))))]
+        if fields and eligible(path):
+            try:
+                evidence = field_evidence(engine.workspace, fields, [path], time.monotonic()+min(0.8, budget_seconds),
+                                          inspect_fields=bool(field_question), prefer_writes=bool(writes))
+            except (PolicyError, OSError, ValueError):
+                evidence = None
+            if evidence and (evidence.get('field_syntax') or not any(s.get('symbol') in fields for s in evidence['sites'])):
+                return evidence
     # A single located implementation can use the existing bounded dependency
     # reader directly. Don't turn comparisons or caller queries into a guess.
     want_tests = bool(re.search(r'测试|用例|断言|\b(?:tests?|specs?|assertions?)\b', masked, re.I))
@@ -156,6 +219,12 @@ def _initial_discovery(engine, question, path, symbol=None, *, paths=(), declara
             **({'queries': queries} if len(queries) > 1 else {}),
             'initial_discovery_error': envelope['error'], 'exhaustive': False}
     initial = envelope['data']
+    if not path and not paths and not declaration_scan and question and not initial.get('symbols'):
+        fields = [q for q in queries if q.isidentifier() and '_' in q]
+        if fields and deadline-time.monotonic() > 0.2:
+            from .source_focus import field_evidence
+            if evidence := field_evidence(engine.workspace, fields, (), deadline):
+                return evidence
     if implementation and not path and deadline - time.monotonic() >= 0.25:
         from .source_answer import searched_function
         row = searched_function(initial, query)
@@ -243,6 +312,13 @@ def source_question(engine, question, path=None, symbol=None, cursor=None):
         if (data.get('initial_discovery_error') or {}).get('code') == 'SOURCE_CHANGED':
             return fail('SOURCE_CHANGED', 'Source changed during the question. Read it again.')
         data['status'] = 'evidence_only' if data.get('sources') else 'needs_lookup'
+        if data.get('field_syntax') and data.get('answer'):
+            data['status'] = 'local_answer'
+        sites = data.get('sites', []) if data.get('query_mode') == 'content' else data.get('symbols', [])
+        owners = {(r.get('symbol') or r.get('name'), r.get('file_path') or data['sources'].get(r.get('source_id'), {}).get('file_path')) for r in sites}
+        if len(owners) == 1 and data.get('sources'):
+            from .prompt_references import supplement_current
+            supplement_current(engine, data, *next(iter(owners)), seconds=0.28, chars=2200)
     sources = data.get('sources', {})
     versions = {(s['file_path'],s['file_hash']) for s in sources.values()}
     if cursor is None and '_site_batch' in data:
@@ -381,6 +457,7 @@ def repository_question(engine, question, *, path=None, symbol=None, allow_local
             return declaration_reply(engine, evidence, question, name, intent, allow_local=allow_local, scanned=True)
     if initial is not None:
         status = ('bounded_implementation' if initial.get('query_mode') == 'implementation_context'
+                  else 'bounded_content' if initial.get('query_mode') == 'content'
                   else 'bounded_literal_search')
         data = {**initial, 'discovery': {**discovery, 'status': status,
             'source_read': bool(initial['sources']),

@@ -228,6 +228,7 @@ def create_server(
     native_repair: bool = False,
     fixed_session: tuple[str, str, str] | None = None,
     share_reference_examples: bool = False,
+    read_capture: tuple[str,str,str] | None = None,
 ) -> tuple[Any, Engine]:
     """Create a FastMCP stdio server and its bounded engine instance."""
 
@@ -426,6 +427,15 @@ def create_server(
 
     engine = Engine(workspace, database, data_root=data_root, task_file=task_file)
     fixed = None
+    if read_capture:
+        from .required_preview import bind_readonly_examples
+        try:
+            if not share_reference_examples or fixed_session or native_repair or answer_sources is not None:
+                raise ValueError('Read-only examples require explicit sharing in a standard session')
+            engine.shared_capture = bind_readonly_examples(engine,*read_capture)
+        except Exception:
+            engine.close()
+            raise
     if fixed_session:
         from .required_preview import fixed_completion
         try:
@@ -664,9 +674,9 @@ def create_server(
             ensure_ascii=False,
         )
 
-    async def preload_change(requirement):
+    async def preload_change(requirement, paths=(), symbols=()):
         packet = await anyio.to_thread.run_sync(lambda: services.investigate_change_packet(
-            engine, requirement=requirement))
+            engine, requirement=requirement, changed_paths=paths, changed_symbols=symbols))
         if packet['error']:
             raise ValueError(packet['error']['code'] + ': ' + packet['error']['message'])
         if answer_sources is not None:
@@ -677,7 +687,7 @@ def create_server(
     @mcp.prompt(
         name="investigate-change",
         title="Investigate a code change",
-        description="Pass requirement alone to preload current Python evidence before the first model turn. With known anchors, get the investigation workflow.",
+        description="Preload current source evidence from a requirement and optional newline-separated paths or symbols.",
     )
     def investigate_change(
         changed_paths: str = "",
@@ -685,9 +695,7 @@ def create_server(
         requirement: str | None = None,
     ):
         if requirement is not None:
-            if changed_paths.strip() or changed_symbols.strip():
-                raise ValueError('Use requirement alone, without changed_paths or changed_symbols')
-            return preload_change(requirement)
+            return preload_change(requirement, changed_paths.strip().splitlines(), changed_symbols.strip().splitlines())
         paths = changed_paths.strip() or "(provide production source paths)"
         symbols = changed_symbols.strip() or "(optional supplementary symbols)"
         metadata = _index_metadata(engine)
@@ -774,7 +782,7 @@ def create_server(
         return invoke(services.impact, engine, symbol)
 
     @mcp.tool(annotations=READ_ONLY_QUERY, description=(
-        "No known file yet? Pass requirement alone (original feature/bug text, including constraints) "
+        "Pass requirement (original feature/bug text, including constraints) with optional source_path and source_symbol "
         "to locate Python web handlers, reuse candidates and shared effects from current source without an index. "
         "Read review_role, observations and guard_inputs before editing; examples and regression checks are not an edit list. "
         "With known anchors use response_detail=focus for generation_contract: cited target, caller uses, "
@@ -1398,9 +1406,11 @@ def run_stdio(
     auto_index: bool = True,
     fixed_session: tuple[str, str, str] | None = None,
     share_reference_examples: bool = False,
+    read_capture: tuple[str,str,str] | None = None,
 ) -> None:
     mcp, engine = create_server(workspace, database, data_root, task_file, auto_index=auto_index,
-                                fixed_session=fixed_session, share_reference_examples=share_reference_examples)
+                                fixed_session=fixed_session, share_reference_examples=share_reference_examples,
+                                read_capture=read_capture)
     try:
         mcp.run(transport="stdio")
     finally:

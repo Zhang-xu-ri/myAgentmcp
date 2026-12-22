@@ -849,8 +849,7 @@ def test_boundaries_and_source_drift(tmp_path, monkeypatch):
     engine = SimpleNamespace(workspace=Workspace(tmp_path, DEFAULT_PROTECTED))
     expired = discover_change(engine.workspace, q, 1000, 2, time.monotonic() - 1)
     assert expired["status"] == "partial" and not expired["sources"]
-    with pytest.raises(ValueError):
-        services.investigate_change_packet(engine, requirement=q, changed_paths="app.py")
+    assert run(tmp_path, q, changed_paths="app.py")["locations"][0]["symbol"] == "apply"
     monkeypatch.setattr(Workspace, "hash_file", lambda *a, **kw: "changed")
     result = services.investigate_change_packet(engine, requirement=q)
     assert result["error"]["code"] == "SOURCE_CHANGED" and not result["data"]
@@ -916,10 +915,10 @@ def test_dispatch_alias_preload_and_derived_defaults(tmp_path):
         packet = json.loads(text.split("\nSource evidence:\n")[-1])
         assert packet["sources"].keys() == d["sources"].keys()
         assert text.count("return Stack(registry.get(key))") == 1 and "file_citation" not in text
-        with pytest.raises(ValueError, match="requirement alone"):
-            asyncio.run(
-                server.get_prompt("investigate-change", {"requirement": task, "changed_paths": "reader.py"})
-            )
+        scoped = asyncio.run(
+            server.get_prompt("investigate-change", {"requirement": task, "changed_paths": "reader.py"})
+        )
+        assert '"paths":["reader.py"]' in scoped.messages[0].content.text
     finally:
         engine.close()
     write(tmp_path, "task.txt", task)

@@ -136,15 +136,14 @@ def worker():
     watchdog = threading.Timer(float(budget_seconds), lambda: os._exit(124))
     watchdog.daemon = True
     watchdog.start()
-    from .engine import DEFAULT_PROTECTED
+    from .engine import source_workspace
     from .parser_setup import configure_parsers
     from myagent.code_index import CodeIndex
-    from myagent.workspace import Workspace
     root, db = Path(workspace), Path(database)
     # The worker owns this lock until exit; explicit --resume uses the same lock.
     with build_lock(db, root, Path(data_root)):
         configure_parsers()
-        index = CodeIndex(db, Workspace(root, DEFAULT_PROTECTED), 1_000_000,
+        index = CodeIndex(db, source_workspace(root), 1_000_000,
                           tree_sitter_cache=db.parent / 'index' / 'tree-sitter',
                           allow_external_storage=True)
         try:
