@@ -24,8 +24,9 @@ def write(root, path, text):
     file.write_text(text, encoding="utf8")
 
 
-def run(root, requirement, **kw):
-    engine = SimpleNamespace(workspace=Workspace(root, DEFAULT_PROTECTED))
+def run(root, requirement, *, engine=None, **kw):
+    if engine is None:
+        engine = SimpleNamespace(workspace=Workspace(root, DEFAULT_PROTECTED))
     result = services.investigate_change_packet(engine, requirement=requirement, **kw)
     assert not result["error"]
     data = result["data"]
@@ -1038,8 +1039,9 @@ def dispatch(account,user,mode):
 
 
 def test_visible_replay_branch_and_filtered_update_not_truncated_claims(tmp_path):
+    root = tmp_path / "repo"
     write(
-        tmp_path,
+        root,
         "orders.py",
         '''@router.post('/return')
 async def receive():
@@ -1057,7 +1059,12 @@ async def receive():
             raise Rejected()
 """,
     )
-    d = run(tmp_path, "图书归还", max_chars=500)
+    # A tight response budget can issue a continuation for omitted evidence.
+    _, engine = create_server(str(root), data_root=str(tmp_path / "cache"))
+    try:
+        d = run(root, "图书归还", engine=engine, max_chars=500)
+    finally:
+        engine.close()
     assert d["status"] == "partial"
     obs = d["locations"][0]["observations"]
     assert obs["boundaries"] == [{"line": 4, "context": "acquire"}]

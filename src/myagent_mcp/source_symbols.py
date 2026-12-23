@@ -25,15 +25,16 @@ def _declarations(engine, packet, path, deadline):
     # failed parses, time limits, or mutable source packets.
     cache = engine.python_declarations if path.endswith('.py') else None
     key = (path, packet.files[path][0])
-    if cache is not None and key in cache and time.monotonic()<deadline:
-        cache.move_to_end(key)
-        return cache[key]
-    rows, _, analysis = _analyze_packet_file(engine, packet, path, deadline)
-    if cache is not None and analysis['status']=='analyzed' and len(rows)<=256:
-        cache[key] = rows, analysis
-        if len(cache)>32:
-            cache.popitem(last=False)
-    return rows, analysis
+    with engine.source_lock:
+        if cache is not None and key in cache and time.monotonic()<deadline:
+            cache.move_to_end(key)
+            return cache[key]
+        rows, _, analysis = _analyze_packet_file(engine, packet, path, deadline)
+        if cache is not None and analysis['status']=='analyzed' and len(rows)<=256:
+            cache[key] = rows, analysis
+            if len(cache)>32:
+                cache.popitem(last=False)
+        return rows, analysis
 
 
 def _add_literal_context(packet, path, queries, deadline):
@@ -153,7 +154,7 @@ def _scope(workspace, path_prefix):
     return prefix, root
 
 
-def _screen_text(workspace, entry):
+def _screen_text(workspace, entry, *, snapshot=False):
     """Only for entries yielded by _paths. Never accept unchecked caller input."""
     from myagent.workspace import decode_text
     from myagent.windows_file_path import opened_file_path, normalized_path
@@ -170,7 +171,12 @@ def _screen_text(workspace, entry):
         if os.name == 'nt' and opened_file_path(handle.fileno()) != normalized_path(str(absolute)):
             return None
         raw = handle.read(size + 1)
-    return decode_text(raw) if len(raw) == size else None
+    if len(raw) != size:
+        return None
+    if snapshot:
+        import hashlib
+        return decode_text(raw), hashlib.sha256(raw).hexdigest()
+    return decode_text(raw)
 
 
 def _screen_entries(workspace, entries, leaf, deadline, scan, max_files, *, byte_limit=8_000_000, owner=None):
@@ -234,7 +240,7 @@ def _screen_entries(workspace, entries, leaf, deadline, scan, max_files, *, byte
                 return
 
 
-def source_symbols(engine, query, *, limit, path_prefix, max_files, deadline, additional_queries=(), paths=(),
+def source_symbols(engine, query, *, limit, path_prefix, max_files, deadline, additional_queries=(), paths=(), catalog=False,
                    declaration_scan=False, python_hits=None):
     workspace = engine.workspace
     prefix, root = _scope(workspace, path_prefix)
@@ -253,7 +259,7 @@ def source_symbols(engine, query, *, limit, path_prefix, max_files, deadline, ad
     queries = (query, *additional_queries)
     pools = [[] for _ in queries]
     observed_by_query = Counter()
-    pool_limit = 50 // len(queries)
+    pool_limit = (2000 if catalog else 50) // len(queries)
     def matches_query(row, spelling):
         needle = spelling.casefold()
         return needle in row['name'].casefold() or needle in row['qualified_name'].casefold()
@@ -264,7 +270,7 @@ def source_symbols(engine, query, *, limit, path_prefix, max_files, deadline, ad
         tier = (0 if qualified == spelling else 1 if name == spelling else
                 2 if qualified.casefold() == needle else 3 if name.casefold() == needle else
                 4 if qualified.casefold().endswith('.' + needle) else 5)
-        return tier, row['file_path'], row['start_line'], qualified
+        return tier, row['kind'] not in ('function','method','api_route','class'), row['file_path'], row['start_line'], qualified
 
     def rank(row):
         return min(rank_for(row, spelling) for spelling in queries)
@@ -306,12 +312,20 @@ def source_symbols(engine, query, *, limit, path_prefix, max_files, deadline, ad
     if declaration_scan and not additional_queries and not paths and not path_prefix:
         owner = query.rpartition('.')[0].rpartition('.')[2].casefold() if python_hits is None else ''
         entries = _screen_entries(workspace, entries, leaves[0], scan_deadline, scan, max_files, owner=owner)
+    elif not paths and not single_file:
+        from .retrieval import search
+        now = time.monotonic()
+        entries = search(workspace, entries, dict.fromkeys(leaves, 1), now+(scan_deadline-now)*0.65,
+                         scan, limit=max_files)
     searched_paths = set()
     for path, size in entries:
+        if time.monotonic() >= scan_deadline:
+            scan['stopped_reason'] = 'analysis_budget'
+            break
         if scan['files_read'] >= max_files or scan['decoded_utf8_bytes'] + size > 8_000_000:
             scan['stopped_reason'] = 'file_or_byte_budget'
             break
-        if size > 256000:
+        if size > 256000 and not (catalog and path.endswith('.py')):
             statuses['file_size_budget'] += 1
             continue
         scan['files_read'] += 1
@@ -321,7 +335,7 @@ def source_symbols(engine, query, *, limit, path_prefix, max_files, deadline, ad
             # Recheck the actual read size, not just enumeration-time metadata.
             actual = len(packet.texts[path].encode('utf-8'))
             scan['decoded_utf8_bytes'] += actual
-            if actual > 256000 or scan['decoded_utf8_bytes'] > 8_000_000:
+            if (actual > 256000 and not (catalog and path.endswith('.py'))) or scan['decoded_utf8_bytes'] > 8_000_000:
                 statuses['file_size_budget'] += 1
                 if scan['decoded_utf8_bytes'] > 8_000_000:
                     scan['stopped_reason'] = 'byte_budget'
@@ -332,7 +346,11 @@ def source_symbols(engine, query, *, limit, path_prefix, max_files, deadline, ad
                 continue
             if python_hits is not None and path.endswith('.py') and len(python_hits) < 32:
                 python_hits[path] = digest
-            declarations, analysis = _declarations(engine, packet, path, scan_deadline)
+            if catalog and path.endswith('.py') and (not single_file or actual > 256000):
+                from .retrieval import python_declarations
+                declarations, analysis = python_declarations(path, packet.texts[path])
+            else:
+                declarations, analysis = _declarations(engine, packet, path, scan_deadline)
             scan['files_analyzed'] += 1
             statuses[analysis['status']] += 1
             if analysis['status'] != 'analyzed':
@@ -341,7 +359,7 @@ def source_symbols(engine, query, *, limit, path_prefix, max_files, deadline, ad
                 continue
             matches = [row for row in declarations if row['kind'] != 'module' and
                        any(matches_query(row, spelling) for spelling in queries)]
-            if analysis['language'] == 'python':
+            if analysis['language'] == 'python' and not (catalog and not single_file):
                 # Graph declarations omit many lowercase assignments. Reuse
                 # code_context's bounded, unevaluated uniqueness checks rather
                 # than reporting an empty lookup for a readable definition.
@@ -379,6 +397,13 @@ def source_symbols(engine, query, *, limit, path_prefix, max_files, deadline, ad
                     packet.files.pop(cached, None)
                     packet.texts.pop(cached, None)
                     getattr(packet, '_python_binding_catalogs', {}).pop(cached, None)
+    if catalog:
+        scan['parse_errors'] = sum(count for status,count in statuses.items() if status != 'analyzed')
+        scan['analysis_status_counts'] = dict(statuses)
+        if observed_matches > min(2, limit):
+            from .retrieval import catalog_page
+            compact = [(r['file_path'],r['start_line'],r['name'],r['kind'],packet.files[r['file_path']][0]) for r in ranked]
+            return catalog_page(engine,query,compact,scan,observed_matches,limit)
     text_omitted, expanded = 0, 0
     # Explicit multi-name source discovery deserves one complete short
     # declaration per requested spelling, while retaining the original two
@@ -544,7 +569,7 @@ def source_symbols(engine, query, *, limit, path_prefix, max_files, deadline, ad
             'freshness_scope': 'current_source_witnesses', 'workspace_changes_unverified': True,
             'presentation': {'requested_limit': limit, 'returned': len(symbols),
                              'observed_matches': observed_matches, 'omitted_observed': observed_matches - len(symbols),
-                             'ranked_pool_limit': 50, 'pool_truncated': any(observed_by_query[q] > pool_limit for q in queries),
+                             'ranked_pool_limit': pool_limit*len(queries), 'pool_truncated': any(observed_by_query[q] > pool_limit for q in queries),
                              'short_declarations_read': expanded,
                              'text_omitted': text_omitted, 'ranking': 'exact qualified/name before case-insensitive exact and substring'},
             'search': {**scan, 'path_prefix': None if paths else prefix,

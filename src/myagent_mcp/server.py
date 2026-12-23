@@ -52,6 +52,13 @@ class SourceLineEdit(TypedDict):
     after: str
 
 
+class SourceInsertion(TypedDict):
+    __pydantic_config__ = ConfigDict(extra='forbid')
+    insert_before_line: Annotated[int, Field(strict=True, ge=1)]
+    source_sha256: Annotated[str, Field(pattern=r'^[a-f0-9]{64}$')]
+    insert: Annotated[str, Field(min_length=1, description='Only new indented lines. The original line is retained automatically.')]
+
+
 class NamedBodyEdit(TypedDict):
     __pydantic_config__ = ConfigDict(extra='forbid')
     symbol: Annotated[str, Field(min_length=1, max_length=500)]
@@ -59,7 +66,7 @@ class NamedBodyEdit(TypedDict):
     body: str
 
 
-SourceEdit = ExactTextEdit | SourceLineEdit | NamedBodyEdit
+SourceEdit = ExactTextEdit | SourceLineEdit | SourceInsertion | NamedBodyEdit
 
 
 class SourceProposal(TypedDict):
@@ -85,7 +92,7 @@ class RetainedProposal(TypedDict):
 # long repair/execution prose is useful during repair, while tool discovery is
 # model context in a read-only question.
 ASK_TOOL_DESCRIPTIONS = {
-    'source_question': 'Ask about a named function, callers, arguments, or state writes. Inspect cited source and follow next for additional sites. Static calls do not establish runtime binding or completeness.',
+    'source_question': 'Ask about a workflow, named function, callers, arguments, or state writes. For end-to-end questions pass the full question once. Check grouped routes, shared values and scan limits. Static candidates are not runtime bindings.',
     'find_symbols': 'Locate declarations by name; indexed mode requires a fresh complete index. mode="source" reads current source; additional_queries accepts up to three more names in the same scan/budget, query_coverage reports each spelling. path_prefix accepts a file or directory. Up to two exact short matches include implementation and bounded Python binding_dependencies. Inspect declaration_read_complete, sources and unread next entries. Navigation, never exhaustive.',
     'find_references': 'Find bounded incoming references for a symbol with file/line witnesses. Ambiguous or truncated identities remain marked.',
     'find_relationships': 'Read bounded graph edges around a symbol. Use for navigation; unresolved endpoints and incomplete pages remain explicit.',
@@ -112,7 +119,7 @@ ASK_TOOL_DESCRIPTIONS = {
 # These tools cannot provide graph evidence from an uninitialized database.
 # Source discovery has its own live-source mode and remains available.
 ASK_INDEX_TOOLS = frozenset({
-    'find_references', 'find_relationships', 'impact', 'verify_change_intent',
+    'find_relationships', 'impact', 'verify_change_intent',
     'affected_tests', 'affected_tests_submit', 'affected_tests_job_status',
     'affected_tests_preview', 'affected_tests_continue', 'task_slice',
 })
@@ -426,6 +433,7 @@ def create_server(
             return result
 
     engine = Engine(workspace, database, data_root=data_root, task_file=task_file)
+    engine.read_only_session = answer_sources is not None
     fixed = None
     if read_capture:
         from .required_preview import bind_readonly_examples
@@ -456,8 +464,8 @@ def create_server(
         )
     elif initial_coverage.get('status') == 'not_run':
         readiness_note = (
-            'No code index is ready. Use code_context for current source, declarations and import-source navigation, '
-            'and build the index before graph queries. '
+            'No code index is ready. Use source_question for workflows, find_symbols and find_references for source candidates, '
+            'and code_context for current source. Only graph-specific queries require indexing. '
         )
     else:
         readiness_note = (
@@ -620,7 +628,7 @@ def create_server(
                 "wire_mode": wire_mode,
                 **({'tool_availability': {
                     'hidden_without_index': sorted(ASK_INDEX_TOOLS) if missing else [],
-                    'symbol_default': 'source' if missing or metadata['index_busy'] else 'indexed',
+                    'symbol_default': 'source' if missing or metadata['index_busy'] else 'auto',
                     'scope': 'Uninitialized graph tools are omitted in this question session; source tools remain. '
                              'An initialized index still requires each tool freshness/coverage guard.'}}
                    if answer_sources is not None else {}),
@@ -735,7 +743,7 @@ def create_server(
         return response_view(response, tool, arguments, detail)
 
     @mcp.tool(annotations=READ_ONLY_QUERY, description=(
-        f"{CODE_INTEL_DESCRIPTION} Locate declarations by literal name. Default mode=\"indexed\" requires a fresh complete index. "
+        'Locate declarations. Default auto uses available graph evidence or searches current files. '
         'When a file is unknown and no fresh index exists, use mode="source": bounded current-source '
         'declaration navigation with excerpts and file/line/hash witnesses; path_prefix accepts a source file or directory. '
         'Exact Python module assignments use unevaluated AST uniqueness checks. '
@@ -744,9 +752,9 @@ def create_server(
         'Short Python matches also return bounded same-file binding_dependencies with source IDs and unread continuations. '
         'Short JS/TS matches may return module const and named value-import helper witnesses; runtime binding stays unverified. '
         'Short Go matches may include direct and one-hop same-file helpers plus same-package source candidates; read completeness and hash-bound continuations are explicit, compiler binding remains unverified. '
-        'Source mode ranks exact names first; at most 50 candidates, 1000 files and a cooperative 0.1–5s budget. '
+        'Source mode ranks exact names first. Broad searches return a compact pageable catalog. '
         'In source mode additional_queries accepts up to three more literal names in the same scan and budget; '
-        'results share the 50-row pool, return limit and source budget. query_coverage reports each spelling; '
+        'results share the return limit and source budget. '
         'For comparisons, paths accepts up to four explicit source files instead of path_prefix, sharing the same '
         'scan, time and reply budgets; path_coverage reports searched/returned files. '
         'a missing or omitted match is not proof of absence. '
@@ -754,18 +762,29 @@ def create_server(
         'Narrow query/path_prefix for further locations. '
         'Never exhaustive; duplicates, overloads and regex candidates are not resolved graph identities. '
         'Follow the returned code_context line/hash for the implementation. ' + CALL_CHAIN_DESCRIPTION))
-    def find_symbols(query: str, limit: int = 50, mode: str = 'indexed',
+    async def find_symbols(query: str, limit: int = 50, mode: str = 'auto',
                      path_prefix: str | None = None, max_files: int = 400,
                      budget_seconds: float = 2.0,
                      additional_queries: Annotated[list[str], Field(max_length=3)] | None = None,
-                     paths: Annotated[list[str], Field(max_length=4)] | None = None) -> dict[str, Any]:
-        return invoke(services.find_symbols, engine, query, limit, mode=mode,
+                     paths: Annotated[list[str], Field(max_length=4)] | None = None,
+                     cursor: str | None = None) -> dict[str, Any]:
+        if cursor is not None:
+            from .retrieval import catalog_next
+            return invoke(catalog_next, engine, cursor, query)
+        return await anyio.to_thread.run_sync(lambda: invoke(services.find_symbols, engine, query, limit, mode=mode,
                       path_prefix=path_prefix, max_files=max_files, budget_seconds=budget_seconds,
-                      additional_queries=additional_queries, paths=paths)
+                      additional_queries=additional_queries, paths=paths, _catalog=True))
 
-    @mcp.tool(annotations=READ_ONLY_QUERY, description=f"{CODE_INTEL_DESCRIPTION} Find indexed incoming references.\n")
-    def find_references(symbol: str, limit: int = 100) -> dict[str, Any]:
-        return invoke(services.find_references, engine, symbol, limit)
+    @mcp.tool(annotations=READ_ONLY_QUERY, description='Find incoming references. Auto falls back to current source calls, writes and literal candidates without claiming graph identity. Use source for shared string values, indexed for strict graph-only results.')
+    async def find_references(symbol: str, limit: int = 100, mode: Literal['auto','indexed','source']='auto',
+                              budget_seconds: float=4.0, cursor: str | None=None) -> dict[str, Any]:
+        if cursor is not None:
+            if mode == 'indexed':
+                return fail('INVALID_ARGUMENT','Source pages cannot be used as indexed references.')
+            from .retrieval import next_references
+            return await anyio.to_thread.run_sync(lambda: invoke(next_references,engine,symbol,cursor))
+        return await anyio.to_thread.run_sync(lambda: invoke(services.find_references, engine, symbol, limit,
+                                                            mode=mode, budget_seconds=budget_seconds))
 
     @mcp.tool(annotations=READ_ONLY_QUERY, description=f"{CODE_INTEL_DESCRIPTION} List indexed callers, callees, tests, and other relations.\n")
     def find_relationships(symbol: str, limit: int = 200, direction: str = "both") -> dict[str, Any]:
@@ -784,6 +803,7 @@ def create_server(
     @mcp.tool(annotations=READ_ONLY_QUERY, description=(
         "Pass requirement (original feature/bug text, including constraints) with optional source_path and source_symbol "
         "to locate Python web handlers, reuse candidates and shared effects from current source without an index. "
+        "For end-to-end workflow questions inspect groups and scan_complete; these are candidates, not an edit list. "
         "Read review_role, observations and guard_inputs before editing; examples and regression checks are not an edit list. "
         "With known anchors use response_detail=focus for generation_contract: cited target, caller uses, "
         "dependencies, behavior sites, test examples and a hash-bound edit_base for supported stubs. "
@@ -801,7 +821,14 @@ def create_server(
         budget_seconds: float = 5.0,
         response_detail: Literal['full', 'focus'] = 'full',
         requirement: str | None = None,
+        cursor: str | None = None,
     ) -> dict[str, Any]:
+        if cursor is not None:
+            if cursor.startswith('facts1.'):
+                from .workflow_search import relation_page
+                return await anyio.to_thread.run_sync(lambda: invoke(relation_page,engine,requirement,cursor))
+            from .search_hits import next_hits
+            return await anyio.to_thread.run_sync(lambda: invoke(next_hits,engine,requirement,cursor))
         return await anyio.to_thread.run_sync(lambda: invoke(
             services.investigate_change_packet, engine,
             requirement=requirement,
@@ -1201,7 +1228,7 @@ def create_server(
         return invoke(read_context_batch, engine, queries, budget_seconds, max_source_chars)
 
     @mcp.tool(annotations=READ_ONLY_QUERY, description=(
-        'Start a source question with a literal function or parameter name. No path or index required. '
+        'Ask about a workflow (完整流程), shared lock, function or parameter. No path or index required. '
         'Returns cited declarations, Python, Go and JS/TS argument flow and supported Python exception chains. '
         'For Python class fields, ask e.g. "Store 哪些方法会修改 queue？" for writes and separate method calls. '
         'For direct Python attribute assignments across files ask "哪些函数会给 queue 赋值？". '
@@ -1403,7 +1430,7 @@ def run_stdio(
     data_root: str | None = None,
     task_file: str | None = None,
     *,
-    auto_index: bool = True,
+    auto_index: bool = False,
     fixed_session: tuple[str, str, str] | None = None,
     share_reference_examples: bool = False,
     read_capture: tuple[str,str,str] | None = None,

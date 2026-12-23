@@ -5,20 +5,18 @@ import os
 import re
 import subprocess
 import time
-from concurrent.futures import ThreadPoolExecutor
+from itertools import chain, islice
 from pathlib import PurePosixPath
 
 from myagent.errors import PolicyError
 from myagent.path_classification import is_test_path
-from myagent.processes import resolve_executable
 
 from .code_context import MAX_FILE_BYTES
-from .source_symbols import _paths, _scope, _screen_text
+from .source_symbols import _paths, _scope
 
 
-def _prefilter(ws, entries, words, deadline, scan):
+def _prefilter(ws, entries, words, deadline, scan, rg):
     """Use fixed strings via stdin. Only probe already screened paths; never trust rg as a source witness."""
-    rg = resolve_executable("rg", excluded_roots=(ws.root,))
     if not rg or not words or (os.name == "nt" and not rg.lower().endswith(".exe")):
         return entries
     patterns = "\n".join(k for k in words if k.strip() and "\n" not in k and "\r" not in k).encode()
@@ -65,7 +63,7 @@ def _prefilter(ws, entries, words, deadline, scan):
             return candidates + entries[start:]
         matched = {os.fsdecode(p).replace("\\", "/") for p in result.stdout.split(b"\0") if p}
         candidates.extend(e for e in batch if e[0] in matched or PurePosixPath(e[0]).stem.casefold() in words)
-        scan["rg_files"] = offset
+        scan["rg_files"] = scan.get("rg_files", 0) + len(batch)
     return candidates
 
 
@@ -365,6 +363,20 @@ def _modules(path, stmt, inventory):
     return [p for p in inventory if p == tail or p.endswith("/" + tail)]
 
 
+def local_imports(fn):
+    """Only unconditional function-scope imports with no competing binding."""
+    from .python_binding_dependencies import _bound
+
+    definitions = {}
+    for node in ast.walk(fn):
+        if node is fn:
+            continue
+        for key in _bound(node):
+            definitions[key] = None if key in definitions else node
+    return {key: node for key, node in definitions.items()
+            if isinstance(node, (ast.ImportFrom, ast.Import)) and node in fn.body}
+
+
 def _assertion_candidates(packet, path, name, inventory, deadline, local_nodes):
     """Only direct calls inside assertions via an unshadowed, unique import."""
     from .python_binding_dependencies import _bound
@@ -375,7 +387,7 @@ def _assertion_candidates(packet, path, name, inventory, deadline, local_nodes):
         if not p.endswith(".py") or not is_test_path(p) or name not in text:
             continue
         try:
-            tree = ast.parse(text)
+            tree = packet.python_tree(p)
         except (SyntaxError, RecursionError, ValueError):
             continue
         imports = {}
@@ -384,8 +396,6 @@ def _assertion_candidates(packet, path, name, inventory, deadline, local_nodes):
                 for alias in stmt.names:
                     if alias.name == name and _modules(p, stmt, inventory) == [path]:
                         imports[alias.asname or name] = stmt
-        if not imports:
-            continue
         for item in (*tree.body, *local_nodes(tree)):
             for key in _bound(item):
                 if key == "*":
@@ -400,7 +410,13 @@ def _assertion_candidates(packet, path, name, inventory, deadline, local_nodes):
                     "test"
                 ):
                     continue
-                keys = imports.keys() - {key for n in ast.walk(fn) for key in _bound(n)}
+                keys = {key: stmt for key,stmt in imports.items()
+                        if not any(key in _bound(n) for n in ast.walk(fn))}
+                for key, stmt in local_imports(fn).items():
+                    if (isinstance(stmt, ast.ImportFrom) and stmt.module
+                            and any(a.name == name and (a.asname or a.name) == key for a in stmt.names)
+                            and _modules(p, stmt, inventory) == [path]):
+                        keys[key] = stmt
                 if not keys:
                     continue
                 for assertion in local_nodes(fn):
@@ -426,11 +442,12 @@ def _assertion_candidates(packet, path, name, inventory, deadline, local_nodes):
                         n
                         for n in ast.walk(check)
                         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in keys
+                        and (keys[n.func.id] in tree.body or keys[n.func.id].end_lineno < n.lineno)
                     ]
                     if calls:
                         call = calls[0]
                         prefix = "" if owner is tree else owner.name + "::"
-                        yield p, imports[call.func.id], prefix + fn.name, fn, assertion, call
+                        yield p, keys[call.func.id], prefix + fn.name, fn, assertion, call
 
 
 def direct_assertions(packet, path, name, inventory, deadline, local_nodes, terms, requirement):
@@ -443,7 +460,9 @@ def direct_assertions(packet, path, name, inventory, deadline, local_nodes, term
         p, _, selector, fn, assertion, _ = row
         start = max(fn.lineno, assertion.lineno - 3)
         include = [assertion]
-        if fn.decorator_list and assertion.lineno - fn.decorator_list[0].lineno <= 10:
+        if (fn.decorator_list and assertion.lineno - fn.decorator_list[0].lineno <= 24
+                and sum(len(line)+10 for line in packet.files[p][1][fn.decorator_list[0].lineno-1:assertion.end_lineno])
+                <= min(2000, packet.remaining-200)):
             start = fn.decorator_list[0].lineno
             include.extend(fn.decorator_list)
         strings = [
@@ -513,6 +532,28 @@ def follow_imports(packet, path, fn, bindings, inventory, scan, deadline, regist
         register(dep, packet.texts[dep])
 
 
+def _diverse_entries(entries):
+    """Sample each directory before spending the read budget on a single large one."""
+    from collections import deque
+
+    overflow = {}
+    counts = {}
+    for entry in entries:
+        folder = entry[0].rpartition('/')[0]
+        counts[folder] = counts.get(folder, 0) + 1
+        if counts[folder] <= 32:
+            yield entry
+        else:
+            overflow.setdefault(folder, deque()).append(entry)
+    pending = deque(overflow.values())
+    while pending:
+        batch = pending.popleft()
+        for _ in range(min(32, len(batch))):
+            yield batch.popleft()
+        if batch:
+            pending.append(batch)
+
+
 def focus_files(packet, scan, terms, paths, deadline, *, only_paths=False, anchors=()):
     """Lightweight search and full source reads have separate limits and deadlines."""
     ws = packet.workspace
@@ -535,80 +576,36 @@ def focus_files(packet, scan, terms, paths, deadline, *, only_paths=False, ancho
     if only_paths:
         return
 
-    entries = []
-    for p, size in _paths(ws, ws.root, screen_end, scan):
-        if p in packet.files or not eligible(p):
-            continue
-        if size > MAX_FILE_BYTES:
-            scan["oversize"] = scan.get("oversize", 0) + 1
-            continue
-        entries.append((p, size))
-    words = {k.casefold(): v for k, v in terms.items() if k}
-    needles = {s.rsplit(".", 1)[-1].casefold(): 36 for s in anchors}
-    identifiers = [k for k in words if k.isascii() and k.isidentifier()][:12]
-    decl = (
-        re.compile(
-            r"(?m)^[ \t]*(?:(?:async\s+)?(?:def|class|function|func|fn)\s+)?(?:"
-            + "|".join(map(re.escape, identifiers))
-            + r")\b"
-        )
-        if identifiers
-        else None
+    from .retrieval import search
+
+    candidates = _diverse_entries(
+        entry
+        for entry in _paths(ws, ws.root, screen_end, scan)
+        if entry[0] not in packet.files and eligible(entry[0])
     )
-
-    def ordering(entry):
-        file = PurePosixPath(entry[0])
-        return (file.stem.casefold() not in words, file.suffix != ".py", entry[1] > 256000)
-
-    def score(entry):
-        if time.monotonic() >= screen_end:
-            return None
-        try:
-            text = _screen_text(ws, entry)
-        except (OSError, PolicyError, ValueError):
-            return None
-        if text is None:
-            return None
-        folded = text.casefold()
-        weight = sum(v for k, v in words.items() if k in folded)
-        if any(k in folded for k in needles):
-            weight += 10000
-        return (bool(weight and decl and decl.search(folded)), weight, not is_test_path(entry[0]))
-
-    compact = len(entries) <= 180 and sum(s for _, s in entries) <= 5_000_000
-    inventory = {p: size for p, size in entries if p.endswith(".py") and not is_test_path(p)}
-    inventory.update((p, 0) for p in packet.files if p.endswith(".py") and not is_test_path(p))
-    if not compact:
-        entries.sort(key=ordering)
-        all_entries = entries
-        rg_deadline = now + (screen_end - now) * 0.8
-        if len(entries) > 180 and time.monotonic() < rg_deadline:
-            entries = _prefilter(ws, entries, needles or words, rg_deadline, scan)
-            if not entries and needles and not paths and time.monotonic() < rg_deadline:
-                entries = _prefilter(ws, all_entries, words, rg_deadline, scan)
-        hits = []
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            for offset in range(0, len(entries), 48):
-                if time.monotonic() >= screen_end or scan["screened_bytes"] >= 128_000_000:
-                    scan["stopped_reason"] = "search_budget"
-                    break
-                batch = entries[offset : offset + 48]
-                for entry, rank in zip(batch, pool.map(score, batch), strict=True):
-                    if rank is None:
-                        scan["unreadable_entries"] += 1
-                        continue
-                    scan["screened_files"] += 1
-                    scan["screened_bytes"] += entry[1]
-                    if rank[1] or PurePosixPath(entry[0]).stem.casefold() in words:
-                        hits.append((rank, entry))
-        hits.sort(key=lambda h: (h[0][1] >= 10000, h[0]), reverse=True)
-        scan["matching_files"] = len(hits)
-        entries = [e for _, e in hits[:64]]
+    initial = list(islice(candidates, 181))
+    observed = packet.inventory
+    needles = [s.rsplit('.',1)[-1].casefold() for s in anchors]
+    if len(initial) <= 180 and sum(size for _, size in initial) <= 5_000_000:
+        entries = [(p, size) for p, size in initial if size <= MAX_FILE_BYTES]
+        scan["oversize"] = len(initial) - len(entries)
+        observed.update(entries)
+    else:
+        entries = search(
+            ws,
+            chain(initial, candidates),
+            terms,
+            screen_end,
+            scan,
+            inventory=observed,
+            required=needles,
+            limit=64,
+            evidence=getattr(packet, "hits", None),
+        )
         if needles:
-            # Prefer actual mentions even when rg is unavailable.
-            scan["focused_identifiers"] = list(needles)
-        if len(hits) > len(entries):
-            scan["stopped_reason"] = scan["stopped_reason"] or "candidate_budget"
+            scan["focused_identifiers"] = needles
+    inventory = {p: size for p, size in observed.items() if p.endswith(".py") and not is_test_path(p)}
+    inventory.update((p, 0) for p in packet.files if p.endswith(".py") and not is_test_path(p))
     for p, size in entries:
         if time.monotonic() >= deadline:
             scan["stopped_reason"] = "time_budget"
@@ -621,4 +618,10 @@ def focus_files(packet, scan, terms, paths, deadline, *, only_paths=False, ancho
             scan["bytes"] += size
         except (OSError, ValueError, PolicyError):
             scan["unreadable_entries"] += 1
+    hits = getattr(packet, "hits", None)
+    if hits is not None:
+        hits.register(terms)
+        for path, text in packet.texts.items():
+            if path in paths or "matching_files" not in scan:
+                hits.observe(path, text, packet.files[path][0], terms, deadline)
     return inventory

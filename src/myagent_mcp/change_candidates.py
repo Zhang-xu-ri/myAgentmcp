@@ -25,7 +25,9 @@ def matches(term, text):
     if term not in text:
         return False
     if term.isascii() and term.isalnum():
-        return bool(re.search(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", text))
+        # A plural resource segment (e.g. records) still describes its singular subject.
+        suffix = 's?' if len(term)>3 and term.isalpha() and not term.endswith('s') else ''
+        return bool(re.search(r"(?<![a-z0-9])" + re.escape(term) + suffix + r"(?![a-z0-9])", text))
     return True
 
 

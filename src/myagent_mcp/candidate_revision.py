@@ -32,6 +32,8 @@ def attach_revision(engine, receipt, proposal, result):
         arguments['symbol'] = edits[0]['symbol']
     elif edits[0].get('start_line'):
         arguments['line'] = edits[0]['start_line']
+    elif edits[0].get('insert_before_line'):
+        arguments['line'] = edits[0]['insert_before_line']
     result['inspect_candidate'] = {'tool': 'code_context', 'arguments': arguments,
         'instruction': 'Read the exact checked candidate source before revising. This uses its retained edits '
                        'and file hash; it neither changes the workspace nor reruns checks. '

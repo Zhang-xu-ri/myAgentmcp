@@ -277,6 +277,18 @@ def source_question(engine, question, path=None, symbol=None, cursor=None):
     from .source_answer import LocalAnswer
     from .envelope import fail, ok, provenance_bundle
     request = {'question':question,'path':path,'symbol':symbol}
+    if (cursor is None and isinstance(question,str) and len(question.encode('utf8')) <= 64000
+            and (symbol is None or isinstance(symbol,str) and symbol.strip() and len(symbol)<=1000)
+            and (path is None or isinstance(path,str) and path.strip() and len(path)<=500)):
+        from .workflow_search import workflow, workflow_terms
+        terms = workflow_terms(question,symbol)
+        if terms:
+            if len(question)<=2000:
+                from .services import investigate_change_packet
+                return investigate_change_packet(engine,requirement=question,source_path=path,source_symbol=symbol)
+            result = workflow(engine,question,terms,[path] if path else [])
+            if result is not None:
+                return result
     page = 0
     if isinstance(cursor, str) and cursor.startswith('sites1.'):
         from .parameter_flow import caller_page

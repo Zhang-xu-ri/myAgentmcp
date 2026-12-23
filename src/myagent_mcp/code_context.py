@@ -43,6 +43,15 @@ class SourcePacket:
         self.alias_resolvers = {}
         self.alias_configurations = set()
         self.js_binding_trees = {}
+        self.python_trees = {}
+        self.inventory = {}
+
+    def python_tree(self, path):
+        """Share parsed trees only inside this immutable, request-local source packet."""
+        import ast
+        if path not in self.python_trees:
+            self.python_trees[path] = ast.parse(self.texts[path])
+        return self.python_trees[path]
 
     def read(self, path: str, expected_hash: str | None = None) -> tuple[str, list[str]]:
         if path not in self.files:

@@ -1430,6 +1430,15 @@ def _retain_candidate_failures(engine, receipt, result, proposal):
     if receipt.get('check_inputs'):
         arguments = _batch_arguments(receipt)
         failed = [row['id'] for row in receipt['differences'] if row.get('matches_requirement') is False]
+    elif receipt.get('mode') == 'requirements' and receipt.get('inline_probe'):
+        # Raw JSON observations are obligations too. A later pytest pass must
+        # not clear a failed or incomplete inline expected_current/relations run.
+        arguments = {key: receipt['inline_spec'][key] for key in
+                     ('command', 'expected_current', 'expected_relations', 'coverage_matrix')
+                     if key in receipt['inline_spec']}
+        arguments.update(mode='requirements', probe_source=receipt['inline_probe'],
+                         probe_suffix=receipt['probe_suffix'])
+        failed = [row['id'] for row in receipt['differences'] if row.get('matches_requirement') is False]
     elif receipt.get('mode') in {'compare_head', 'command_exit'} and receipt.get('inline_probe'):
         arguments = {key: receipt['inline_spec'][key] for key in
                      ('command', 'expected_changes', 'expected_current', 'required_observation_ids', '_frozen_tests') if key in receipt['inline_spec']}
@@ -2087,6 +2096,15 @@ def _retain_preview(engine, token, head, path, edits, result):
 def _validate_edits(path, edits):
     if not isinstance(path, str) or not isinstance(edits, list) or not 1 <= len(edits) <= 32:
         raise ValueError('Supply a repository file and 1-32 exact edits')
+    if isinstance(edits[0], dict) and 'insert_before_line' in edits[0]:
+        edit = edits[0]
+        if (len(edits) != 1 or set(edit) != {'insert_before_line', 'source_sha256', 'insert'}
+                or type(edit['insert_before_line']) is not int or edit['insert_before_line'] < 1
+                or not isinstance(edit['source_sha256'], str) or not re.fullmatch(r'[a-f0-9]{64}', edit['source_sha256'])
+                or not isinstance(edit['insert'], str) or not edit['insert'].strip()
+                or len(_json(edit).encode()) > 64000):
+            raise ValueError('Supply a single insert_before_line, source_sha256 and nonempty insert within 64 KiB')
+        return
     if isinstance(edits[0], dict) and 'symbol' in edits[0]:
         edit = edits[0]
         if (len(edits) != 1 or set(edit) != {'symbol', 'source_sha256', 'body'}
@@ -2134,6 +2152,21 @@ def _stage_proposal(directory, manifest, path, edits, runtime=None, *, inspectio
 
 
 def _edited_bytes(data, edits, *, path=None, runtime=None):
+    if 'insert_before_line' in edits[0]:
+        edit = edits[0]
+        if edit['source_sha256'] != _hash(data):
+            raise ValueError('Insertion refers to different source bytes')
+        lines = StringIO(data.decode('utf-8'), newline='').readlines()
+        index = edit['insert_before_line'] - 1
+        if not 0 <= index < len(lines):
+            raise ValueError('Insertion is outside the source file')
+        original = lines[index]
+        ending = original[len(original.rstrip('\r\n')):] or ('\r\n' if b'\r\n' in data else '\n')
+        block = edit['insert'].replace('\r\n','\n').replace('\r','\n').rstrip(' \t\n')
+        if block.split('\n')[-1].rstrip() == original.rstrip():
+            raise ValueError('Insertion repeats the preserved line. Submit new lines only.')
+        lines.insert(index, block.replace('\n',ending) + ending)
+        return ''.join(lines).encode('utf-8')
     if 'symbol' in edits[0]:
         from .patch_scope import replace_body
         edit = edits[0]
@@ -2344,6 +2377,21 @@ def _execute(engine, spec, probe_bytes, probe_relative, timeout_seconds, identit
                                           candidate=proposal[0] if proposal else None)
                     receipt['frozen_test_snapshot_sha256'] = _hash(_json(frozen).encode())
                 directories.insert(0, ('baseline', baseline))
+            # Match the original-test runner's host-pinned version input. It is
+            # measurement apparatus, not an editable part of the candidate.
+            from .test_verification import _version_input
+            python_probe = receipt['probe_suffix'] == '.py'
+            version_input = _version_input(workspace, head) if python_probe else None
+            if version_input:
+                relative, raw = version_input
+                digest = _hash(raw)
+                if relative == probe_relative or any(relative in snapshot for snapshot in expected_snapshots.values()):
+                    raise ValueError('Generated version input overlaps a snapshot source or probe')
+                for label, directory in directories:
+                    with (directory / relative).open('xb') as stream:
+                        stream.write(raw)
+                    expected_snapshots[label][relative] = digest
+                receipt['generated_version'] = {'path':relative, 'sha256':digest}
             # The probe is the shared measurement apparatus, not a source change.
             for _, directory in directories:
                 path = directory / probe_relative
@@ -2483,6 +2531,7 @@ def _execute(engine, spec, probe_bytes, probe_relative, timeout_seconds, identit
             if (_snapshot(workspace) != manifest
                     or _git(workspace, 'rev-parse', 'HEAD').decode().strip() != head
                     or not inputs_unchanged()
+                    or (python_probe and _version_input(workspace, head) != version_input)
                     or _history_environment_hash() != receipt['environment_sha256']
                     or _hash(executable_path.read_bytes()) != receipt['executable_sha256']):
                 receipt['status'] = 'stale'
@@ -2607,6 +2656,7 @@ def _execute(engine, spec, probe_bytes, probe_relative, timeout_seconds, identit
             return result
         failed = [r['id'] for r in rows if not r.get('matches_requirement')]
         result = {'status': receipt['status'], 'reason': receipt.get('reason'), 'scope': 'proposed_edits_only',
+                **({'generated_version':receipt['generated_version']} if receipt.get('generated_version') else {}),
                 'path': proposal[0], 'base_sha256': receipt.get('source_snapshot_sha256'),
                 'environment_sha256': receipt['environment_sha256'], 'executable_sha256': receipt['executable_sha256'],
                 'candidate_sha256': receipt.get('candidate_sha256'), 'checks_executed': len(rows),
@@ -3052,6 +3102,14 @@ def verification_status(engine, *, mode: str = 'compare_head', source_witnesses=
             _, probe = workspace.require_readable(receipt['probe_path'])
             inputs_fresh = (_hash(spec.read_bytes()) == receipt['spec_sha256']
                             and _hash(probe.read_bytes()) == receipt['probe_sha256'])
+        def version_matches():
+            if not receipt.get('generated_version'):
+                return True
+            from .test_verification import _version_input
+            version = _version_input(workspace, receipt['baseline_commit'])
+            return bool(version and receipt['generated_version'] == {
+                'path': version[0], 'sha256': _hash(version[1])})
+
         # Stop at the first differing binding. Report only its name, never
         # environment contents. Cheap identity checks precede the source scan.
         checks = (
@@ -3060,6 +3118,7 @@ def verification_status(engine, *, mode: str = 'compare_head', source_witnesses=
             ('task', lambda: receipt.get('task_binding') == (engine.task_requirements.binding() if engine.task_requirements else None)),
             ('probe_or_spec', lambda: inputs_fresh),
             ('environment', lambda: not receipt.get('environment_sha256') or receipt['environment_sha256'] == _history_environment_hash()),
+            ('generated_version', version_matches),
             ('source', lambda: _snapshot(workspace) == receipt['source_manifest']),
             ('executable', lambda: _hash(Path(receipt['command'][0]).read_bytes()) == receipt['executable_sha256']),
         )

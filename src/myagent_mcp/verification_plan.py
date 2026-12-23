@@ -2,6 +2,68 @@
 from __future__ import annotations
 
 
+def investigation_verification(data, workspace):
+    """Turn a unique implementation and witnessed assertions into an opt-in check.
+
+    Do not run Git, pytest or repository code during a source investigation. The
+    verifier, not this plan, resolves HEAD and witnesses actual target execution.
+    """
+    from myagent.path_classification import is_test_path
+
+    review = data['before_edit']
+    if not data.get('next_read') or review.get('needs_location'):
+        return
+    entry = data['locations'][0]
+    if (entry['kind'] != 'entry_candidate' or data.get('top_score_ties') != 1
+            or review.get('check_implementation') not in (None, entry['source_id'])):
+        return
+    source = data['sources'][entry['source_id']]
+    path, symbol = source['file_path'], entry['symbol']
+    if (not path.endswith('.py') or is_test_path(path) or len(symbol) > 500 or len(path) > 500
+            or not all(part.isidentifier() for part in symbol.split('.'))):
+        return
+    selectors = {}
+    for row in data['baseline_candidates']:
+        selector = row.get('test_selector')
+        if (row['kind'] not in {'direct_test_assertion', 'exception_check_candidate'}
+                or not selector or row.get('symbol') != symbol or not row.get('import_source_id')
+                or len(selector) > 600 or selector.startswith('-')):
+            continue
+        test = data['sources'][row['source_id']]
+        if selector.partition('::')[0] == test['file_path'] and is_test_path(test['file_path']):
+            selectors.setdefault(selector, row['source_id'])
+    target = {'path': path, 'symbol': symbol}
+    arguments = {'target': target, 'mode': 'compatibility'}
+    if selectors:
+        arguments['test_selectors'] = list(selectors)[:6]
+    plan = {
+        'status': 'not_run', 'target_source_id': entry['source_id'],
+        'selection': 'current_assertion_candidates' if selectors else 'discover_in_head',
+        'assertion_source_ids': list(selectors.values())[:6],
+        'omitted_selectors': max(0, len(selectors) - 6),
+        'requires': ['execution_permission', 'git_root_with_head', 'external_task_python'],
+        'scope': 'Original HEAD tests only. A pass does not verify new behavior or unselected callers.',
+    }
+    if not (workspace.root / '.git').exists():
+        plan.update(status='needs_git_root')
+    else:
+        plan['next_action'] = {'tool': 'verify_tests', 'arguments': arguments, 'supply': ['python']}
+        if not source.get('range_truncated') and not entry.get('body_cut'):
+            plan['draft'] = {'path': path, 'edits': [{'symbol': symbol, 'source_sha256': source['file_hash']}]}
+            plan['draft_usage'] = ('Before writing: add the complete indented body to edits[0], pass draft as '
+                                   'proposed_edit. Keep unchanged branches and docstring.')
+            if continuation := entry.get('fallthrough'):
+                line = continuation['continuation_line']
+                plan['local_edit'] = {
+                    'path': path, 'edits': [{'insert_before_line': line, 'source_sha256': source['file_hash']}],
+                }
+                plan['local_edit_usage'] = (
+                    'For a new case after the existing guards, fill edits[0].insert with only the new indented '
+                    'branch and pass local_edit as proposed_edit. The original fallback is retained automatically. '
+                    'Use only if no required checks or effects are bypassed.')
+    data['verification_plan'] = plan
+
+
 def _accepted_changes(requirements):
     """Join observed existing-value changes with exact host clauses, not verdicts."""
     from .prose import executed_change_text

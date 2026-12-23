@@ -211,9 +211,11 @@ def attach_delivery(engine, receipt, proposal, result):
                'runtime_dependencies':'not_fingerprinted; selected observations only'}
     if result.get('node_execution'):
         summary['node_execution'] = result['node_execution']
+    if receipt.get('generated_version'):
+        summary['generated_version'] = receipt['generated_version']
     if receipt.get('protocol') == 'myagent-test-verification-v1':
         summary['test_mode'] = receipt.get('mode', 'compatibility')
-        for key in ('generated_version','wrapper_identity','mapping_checks','input_state_checks'):
+        for key in ('wrapper_identity','mapping_checks','input_state_checks'):
             if key in receipt:
                 summary[key] = receipt[key]
         if receipt.get('pickle_state_checks'):
