@@ -9,6 +9,7 @@ from myagent.javascript_aliases import _mask_javascript_non_code
 from myagent.path_classification import is_test_path
 
 from .javascript_callers import _module
+from .javascript_flow import CALLABLES
 from .javascript_parameters import _walk
 from .nearby_calls import _matches_module, _unshadowed
 from .source_aliases import source_aliases
@@ -39,10 +40,36 @@ def _url(expression):
     return "".join(parts).split("?")[0].rstrip("/")
 
 
+def _request_function(root, line, column, deadline):
+    """Find the innermost function whose body contains the request."""
+    # _requests supplies a one-based line and a zero-based UTF-8 byte column.
+    row = line - 1
+    node = root.named_descendant_for_point_range((row, column), (row, column + 1))
+    while node and time.monotonic() < deadline:
+        parent = node.parent
+        if not parent or parent.type == "class_body":
+            break
+        if parent.type in CALLABLES:
+            # Stop even for callbacks and default arguments, which cannot
+            # establish a direct request in the outer wrapper's body.
+            return parent if parent.child_by_field_name("body") == node else None
+        node = parent
+    return None
+
+
 def _wrapper(packet, path, line, column, runtime, deadline):
     """Only direct methods of an exported object; nested objects do not count."""
     root = _module(packet, path, runtime, deadline)
     if not root:
+        return None, None
+    value = _request_function(root, line, column, deadline)
+    if not value or value.type not in ("arrow_function", "function_expression"):
+        return None, None
+    pair = value.parent
+    if not pair or pair.type != "pair" or pair.child_by_field_name("value") != value:
+        return None, None
+    key = pair.child_by_field_name("key")
+    if not key or key.type != "property_identifier":
         return None, None
     for stmt in root.named_children:
         if stmt.type != "export_statement" or not stmt.start_point.row < line <= stmt.end_point.row + 1:
@@ -53,27 +80,9 @@ def _wrapper(packet, path, line, column, runtime, deadline):
         for var in decl.named_children:
             obj = var.child_by_field_name("value")
             name = var.child_by_field_name("name")
-            if not obj or obj.type != "object" or not name or name.type != "identifier":
-                continue
-            for pair in obj.named_children:
-                if (
-                    pair.type != "pair"
-                    or pair.start_point.row + 1 != line
-                    or pair.start_point.column > column
-                ):
-                    continue
-                if pair.end_point.row + 1 == line and column >= pair.end_point.column:
-                    continue
-                key = pair.child_by_field_name("key")
-                value = pair.child_by_field_name("value")
-                if (
-                    key
-                    and key.type == "property_identifier"
-                    and value
-                    and value.type in ("arrow_function", "function_expression")
-                ):
-                    contract = _client_contract(root, value) if path.endswith((".ts", ".tsx")) else None
-                    return (name.text.decode(), name.start_point.row + 1, contract), key.text.decode()
+            if obj and obj.type == "object" and pair.parent == obj and name and name.type == "identifier":
+                contract = _client_contract(root, value) if path.endswith((".ts", ".tsx")) else None
+                return (name.text.decode(), name.start_point.row + 1, contract), key.text.decode()
     return None, None
 
 

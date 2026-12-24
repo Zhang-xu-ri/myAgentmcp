@@ -14,7 +14,9 @@ import pytest
 from myagent.workspace import Workspace
 from myagent_mcp import services
 from myagent_mcp.change_discovery import discover_change
-from myagent_mcp.engine import DEFAULT_PROTECTED
+from myagent_mcp.client_routes import _requests
+from myagent_mcp.code_context import SourcePacket
+from myagent_mcp.engine import DEFAULT_PROTECTED, Engine
 from myagent_mcp.server import create_server
 
 
@@ -364,6 +366,113 @@ async function approve(id: number){
         protected = invoke("修复确认借阅，不改前端页面和按钮", 2)
         assert "inspect_client" not in protected["before_edit"]
         assert all(r["review_role"] == "regression_check" for r in protected["impact"])
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("path, language", [("api.js", "javascript"), ("api.ts", "typescript")])
+def test_request_owner_is_the_direct_exported_function_body(tmp_path, path, language):
+    write(
+        tmp_path,
+        path,
+        """export const files = {
+  inline: () => http.post('/confirm'), sibling: () => http.post('/confirm'),
+  split: opts =>
+    http.post('/confirm', opts),
+  save: function (opts) {
+    const data = {id: opts.id}
+    return /* 确认 */ http.post('/confirm', data)
+  },
+  later: () => queue(() => http.post('/confirm')),
+  retry: () => {
+    function nested() { return http.post('/confirm') }
+    return nested()
+  },
+  defaults: (flag = http.post('/confirm')) => flag,
+  inner: {confirm: () => http.post('/confirm')},
+}
+""",
+    )
+    engine = Engine(tmp_path)
+    try:
+        runtime = engine.index.tree_sitter
+        if not runtime or not runtime.can_parse(language):
+            pytest.skip(f"requires installed {language} parser")
+        packet = SourcePacket(engine.workspace, max_chars=4000)
+        packet.read(path)
+        hits = _requests(packet, [path], "post", "/confirm", time.monotonic() + 5, runtime)
+        assert [(line, owner and owner[0], key) for _, line, owner, key, _ in hits] == [
+            (2, "files", "inline"),
+            (2, "files", "sibling"),
+            (4, "files", "split"),
+            (7, "files", "save"),
+            (9, None, None),
+            (11, None, None),
+            (14, None, None),
+            (15, None, None),
+        ]
+    finally:
+        engine.close()
+
+
+def test_both_upload_routes_link_to_the_shared_vue_handler(tmp_path):
+    write(
+        tmp_path,
+        "service.py",
+        '''router = APIRouter()
+@router.post('/upload/confirm')
+def confirm_upload():
+    """普通上传确认"""
+@router.post('/import/confirm')
+def confirm_import():
+    """知识库导入确认"""
+''',
+    )
+    write(
+        tmp_path,
+        "api.ts",
+        """export const files = {
+  confirm: (opts: Options) => {
+    const data = {id: opts.id}
+    if (opts.ordinary) {
+      return http.post('/upload/confirm', data)
+    }
+    return http.post('/import/confirm', data)
+  }
+}
+""",
+    )
+    write(
+        tmp_path,
+        "Upload.vue",
+        """<template>
+<h3>我的上传</h3>
+<button @click="submit(opts)">确认</button>
+</template>
+<script setup lang="ts">
+import {files as api} from './api'
+async function submit(opts) {
+  await api.confirm(opts)
+}
+</script>""",
+    )
+    server, engine = create_server(str(tmp_path), auto_index=False)
+    try:
+        if not engine.index.tree_sitter or not engine.index.tree_sitter.can_parse("typescript"):
+            pytest.skip("requires installed TypeScript parser")
+        for action, line in (("普通上传确认", 5), ("知识库导入确认", 7)):
+            args = {"requirement": f"新增上传撤回，参考{action}，在我的上传页面增加按钮", "max_related": 6}
+            _, result = asyncio.run(server.call_tool("investigate_change_packet", args))
+            assert not result["error"]
+            data = result["data"]
+            rows = [r for r in data["impact"] if r["kind"].startswith("client_")]
+            assert [r["kind"] for r in rows] == ["client_request", "client_usage", "client_control"]
+            request, usage, control = rows
+            assert (request["line"], request["member"]) == (line, "confirm")
+            assert data["sources"][usage["source_id"]]["file_path"] == "Upload.vue"
+            assert usage["request_source_id"] == request["source_id"]
+            assert control["caller_source_id"] == usage["source_id"]
+            assert (control["handler"], control["event"], control["line"]) == ("submit", "@click", 3)
     finally:
         engine.close()
 
