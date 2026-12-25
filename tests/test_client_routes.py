@@ -197,3 +197,541 @@ http.post('/upload/confirm')
     packet = SimpleNamespace(texts={"api.ts": source})
     hits = _requests(packet, ["api.ts"], "post", "/upload/confirm", time.monotonic() + 5, None)
     assert list(hits) == [("api.ts", 5, None, None, "http")]
+    [hit] = _requests(packet, ["api.ts"], "post", "/upload/confirm", time.monotonic() + 5, None,
+                      with_evidence=True)
+    assert hit[-1].condition_status == "unresolved"
+
+
+def _sites(tmp_path, web, source, method="post", route="/upload/confirm", path="api.ts"):
+    _, engine = web
+    (tmp_path / path).write_text(source, encoding="utf8")
+    packet = SourcePacket(engine.workspace, max_chars=4000)
+    packet.read(path)
+    hits = list(_requests(
+        packet, [path], method, route, time.monotonic() + 5, engine.index.tree_sitter, with_evidence=True,
+    ))
+    return [hit[-1] for hit in hits]
+
+
+def _parameters(*args, **kwargs):
+    return [site.parameters for site in _sites(*args, **kwargs)]
+
+
+def _pairs(rows):
+    return [(r.get("name"), r["expression"]) for r in rows]
+
+
+def test_parameter_sources_reach_mcp_without_losing_the_vue_caller(tmp_path, web):
+    (tmp_path / "service.py").write_text(
+        '''router = APIRouter(prefix="/api/v1")
+@router.post("/upload/{id}/confirm")
+def confirm_upload():
+    """普通上传确认"""
+''', encoding="utf8",
+    )
+    (tmp_path / "api.ts").write_text(
+        """export const files = {
+  confirm: (opts: Options) => {
+    const data = {
+      id: opts.bodyId,
+      name: opts.name,
+      status: 1
+    }
+    if (opts.ordinary) {
+      return http.post(
+        `/upload/${opts.fileId}/confirm?lang=${opts.lang}#tab`,
+        data,
+        {headers: {id: 'ignore'}, params: {id: opts.queryId}}
+      )
+    }
+  }
+}
+""", encoding="utf8",
+    )
+    (tmp_path / "Upload.vue").write_text(
+        """<template><button @click="submit">确认</button></template>
+<script setup lang="ts">
+import {files} from './api'
+async function submit() {
+  await files.confirm(opts)
+}
+</script>""", encoding="utf8",
+    )
+    server, _ = web
+    args = {"requirement": "新增上传撤回，参考普通上传确认，在我的上传页面增加按钮", "max_related": 6}
+    _, result = asyncio.run(server.call_tool("investigate_change_packet", args))
+    assert not result["error"]
+    data = result["data"]
+    request, usage, control = [r for r in data["impact"] if r["kind"].startswith("client_")]
+    assert usage["request_source_id"] == request["source_id"]
+    assert control["caller_source_id"] == usage["source_id"]
+    assert (request["line"], request["path_template"]) == (9, "/upload/{opts.fileId}/confirm")
+    [condition] = request["conditions"]
+    assert (condition["expression"], condition["expected"], condition["line"]) == ("opts.ordinary", True, 8)
+    assert request["condition_status"] == "guarded"
+    assert all(sid in data["sources"] for sid in request["condition_source_ids"])
+    params = request["parameters"]
+    assert _pairs(params["path"]) == [("id", "opts.fileId")]
+    assert _pairs(params["query"]) == [("lang", "opts.lang"), ("id", "opts.queryId")]
+    assert _pairs(params["body"]) == [("id", "opts.bodyId"), ("name", "opts.name"), ("status", "1")]
+    assert params["body"][0]["via"] == "data"
+    assert [r["line"] for r in params["body"]] == [4, 5, 6]
+    assert all(any(s["file_path"] == "api.ts" and s["line"] <= n <= s["end_line"]
+                   for s in data["sources"].values()) for n in (3, 4, 5, 6, 9, 10, 11, 12))
+
+
+@pytest.mark.parametrize("client", ["request", "axios", "http.request"])
+def test_config_parameters_shorthand_and_duplicate_query_keys(tmp_path, web, client):
+    [params] = _parameters(tmp_path, web, """function save(opts) {
+  const params = {page: opts.page}
+  const data = {url: opts.url, method: 'put', params: opts.bodyParams}
+  return CLIENT({url: '/upload/confirm?tag=a&tag=b#part', method: 'post',
+                params, data, headers: {params: 0}})
+}""".replace("CLIENT", client), path="api.js")
+    assert _pairs(params["query"]) == [("tag", "a"), ("tag", "b"), ("page", "opts.page")]
+    assert _pairs(params["body"]) == [("url", "opts.url"), ("method", "'put'"), ("params", "opts.bodyParams")]
+    assert not params["path"]
+
+
+def test_get_query_and_path_bindings_in_vue(tmp_path, web):
+    [params] = _parameters(tmp_path, web, """<script setup lang="ts">
+function load(opts: Options) {
+  const uid = opts.userId
+  const page = opts.page
+  return http.get('/users/' + uid + '/items/12?pageSize=' + opts.size, {
+    params: {page, 'show-all': true}, timeout: 200
+  })
+}
+</script>""", "get", "/api/users/<int:user_id>/items/{item_id}", "List.vue")
+    assert _pairs(params["path"]) == [("user_id", "uid"), ("item_id", "12")]
+    assert params["path"][0]["origin"] == "opts.userId"
+    assert _pairs(params["query"]) == [("pageSize", "opts.size"), ("page", "page"), ("show-all", "true")]
+    assert params["query"][1]["origin"] == "opts.page"
+    assert not params["body"]
+
+
+@pytest.mark.parametrize("method", ["put", "patch", "post"])
+def test_positional_body_and_local_configuration(tmp_path, web, method):
+    [params] = _parameters(tmp_path, web, """function save(opts) {
+  const cfg = { params: { source: 'web' }, headers: opts.headers }
+  return http.METHOD('/upload/confirm', { fileId: opts.id }, cfg)
+}""".replace("METHOD", method), method)
+    assert _pairs(params["body"]) == [("fileId", "opts.id")]
+    assert _pairs(params["query"]) == [("source", "'web'")]
+
+
+def test_delete_reads_config_data_not_headers_as_body(tmp_path, web):
+    [params] = _parameters(tmp_path, web, """http.delete('/upload/confirm', {
+  data: {id: opts.id}, params: {force: false}, headers: {x: 1}
+})""", "delete")
+    assert _pairs(params["body"]) == [("id", "opts.id")]
+    assert _pairs(params["query"]) == [("force", "false")]
+
+
+def test_local_sources_stop_at_function_scope_and_unknown_calls(tmp_path, web):
+    hits = _parameters(tmp_path, web, """function outer() {
+  const data = {id: wrong}
+  function send() { http.post('/upload/confirm', data) }
+  {
+    const data = {id: right}
+    http.post('/upload/confirm', data)
+  }
+}
+function dynamic(opts) {
+  const data = getData(opts)
+  http.post('/upload/confirm', data)
+}""")
+    outer, inner, dynamic = [p["body"] for p in hits]
+    assert _pairs(outer) == [(None, "data")] and outer[0]["resolution"] == "unresolved"
+    assert _pairs(inner) == [("id", "right")]
+    assert dynamic[0]["origin"] == "getData(opts)"
+    assert dynamic[0]["resolution"] == "unresolved"
+
+
+@pytest.mark.parametrize("change", [
+    "data.id = another", "if (flag) data['id']++", "delete data.id",
+    "Object.assign(data, changes)", "edit(data)", "const alias = data; alias.id = another",
+])
+def test_possible_mutations_do_not_report_stale_fields(tmp_path, web, change):
+    [params] = _parameters(tmp_path, web, """function save(opts) {
+  const data = {id: opts.id}
+  CHANGE
+  return http.post('/upload/confirm', data)
+}""".replace("CHANGE", change))
+    assert _pairs(params["body"]) == [(None, "data")]
+    assert params["body"][0]["resolution"] == "unresolved"
+
+
+def test_ambiguous_object_and_unknown_argument_keep_the_request(tmp_path, web):
+    spread, duplicate, factory = _parameters(tmp_path, web, """http.post('/upload/confirm', {id, ...extra})
+http.post('/upload/confirm', {id: a, id: b})
+http.post('/upload/confirm', getData(opts))""")
+    for params in (spread, duplicate, factory):
+        [body] = params["body"]
+        assert body["resolution"] == "unresolved" and "name" not in body
+    assert factory["body"][0]["expression"] == "getData(opts)"
+
+
+def test_no_inner_shadow_capture_or_stale_origins(tmp_path, web):
+    hits = _parameters(tmp_path, web, """function shadow(opts) {
+  const cfg = {params: opts}
+  {
+    const opts = {id: 'wrong'}
+    return http.post('/upload/confirm', {}, cfg)
+  }
+}
+function captured(opts) {
+  const data = {id: opts.id}
+  function update() { return mutate(data) }
+  update()
+  return http.post('/upload/confirm', data)
+}
+function mutatingArgument(opts) {
+  const data = {id: opts.id}
+  return http.post('/upload/confirm', data, {params: mutate(data)})
+}""")
+    shadow, captured, mutation = hits
+    assert _pairs(shadow["query"]) == [(None, "opts")]
+    for params in (captured, mutation):
+        assert _pairs(params["body"]) == [(None, "data")]
+        assert params["body"][0]["resolution"] == "unresolved"
+
+
+def test_shared_upload_data_before_and_after_return(tmp_path, web):
+    source = """export const files = {
+  confirm: (opts: Options) => {
+    const data = {id: opts.id}
+    if (opts.ordinary) {
+      return http.post('/upload/confirm', data)
+    }
+    return http.post('/import/confirm', data)
+  }
+}"""
+    for route in ("/upload/confirm", "/import/confirm"):
+        [params] = _parameters(tmp_path, web, source, route=route)
+        assert _pairs(params["body"]) == [("id", "opts.id")]
+
+
+def test_bound_local_variable_before_write_and_query_literals(tmp_path, web):
+    before, after = _parameters(tmp_path, web, """function save(opts) {
+  let data = {id: opts.id}
+  http.post('/upload/confirm?title=a+b&page=' + opts.page, data)
+  data = other
+  http.post('/upload/confirm', data)
+}""")
+    assert _pairs(before["query"]) == [("title", "a+b"), ("page", "opts.page")]
+    assert _pairs(before["body"]) == [("id", "opts.id")]
+    assert _pairs(after["body"]) == [(None, "data")]
+
+
+def test_oversized_source_does_not_displace_request_or_vue(tmp_path, web):
+    (tmp_path / "service.py").write_text(
+        '''router = APIRouter()
+@router.post('/upload/confirm')
+def confirm_upload():
+    """普通上传确认"""
+''', encoding="utf8",
+    )
+    (tmp_path / "api.js").write_text(
+        """export const files = {
+  confirm: (opts) => {
+    const data = {large: '""" + "x" * 2000 + """'}
+    return http.post('/upload/confirm', data)
+  }
+}""", encoding="utf8",
+    )
+    (tmp_path / "Upload.vue").write_text(
+        """<template><button @click="submit">确认</button></template>
+<script setup>
+import {files} from './api'
+async function submit() {
+  await files.confirm(opts)
+}
+</script>""", encoding="utf8",
+    )
+    server, _ = web
+    args = {"requirement": "新增上传撤回，参考普通上传确认，在我的上传页面增加按钮", "max_related": 6}
+    _, result = asyncio.run(server.call_tool("investigate_change_packet", args))
+    assert not result["error"]
+    data = result["data"]
+    request, usage, control = [r for r in data["impact"] if r["kind"].startswith("client_")]
+    assert (request["line"], request["member"]) == (4, "confirm")
+    assert request["parameters_truncated"]
+    assert usage["request_source_id"] == request["source_id"]
+    assert control["caller_source_id"] == usage["source_id"]
+    assert not data["scan"]["text_truncated"]
+
+
+def test_spread_has_no_known_argument_positions_and_field_output_is_bounded(tmp_path, web):
+    fields = ", ".join(f"key{i}: {i}" for i in range(24))
+    spread, large = _parameters(tmp_path, web, """
+http.post('/upload/confirm?tag=x', ...args, {params: {page: 2}})
+http.post('/upload/confirm', {FIELDS}, {params: {page: 3}})
+""".replace("FIELDS", fields))
+    assert not spread["body"] and spread["unresolved_arguments"]["line"] == 2
+    assert _pairs(spread["query"]) == [("tag", "x")]
+    assert large["truncated"] and len(large["body"]) == 12
+    assert _pairs(large["query"]) == [("page", "3")]
+
+
+def test_optional_evidence_skips_unrelated_config_lines(tmp_path, web):
+    from myagent_mcp.client_parameters import attach_parameters
+
+    _, engine = web
+    source = """http.post('/upload/confirm',
+  {fileId: opts.id},
+  {
+    headers: {
+      oversized: '""" + "x" * 2000 + """'
+    },
+    params: {source: 'web'}
+  }
+)"""
+    (tmp_path / "api.ts").write_text(source, encoding="utf8")
+    packet = SourcePacket(engine.workspace, max_chars=800)
+    sid = packet.add("api.ts", 1, 1, role="client_request")
+    deadline = time.monotonic() + 5
+    [hit] = _requests(packet, ["api.ts"], "post", "/upload/confirm", deadline, engine.index.tree_sitter,
+                      with_evidence=True)
+    request = {"source_id": sid}
+    attach_parameters(packet, "api.ts", request, hit[-1], deadline)
+    assert _pairs(request["parameters"]["body"]) == [("fileId", "opts.id")]
+    assert _pairs(request["parameters"]["query"]) == [("source", "'web'")]
+    assert not packet.omitted
+    assert all("oversized" not in snippet["text"] for snippet in packet.snippets)
+
+
+def test_tied_routes_share_a_local_parameter_source_after_both_requests(tmp_path, web):
+    (tmp_path / "service.py").write_text(
+        '''@router.post("/upload/confirm")
+def confirm_upload():
+    """文件确认"""
+@router.post("/import/confirm")
+def confirm_import():
+    """文件确认"""
+''', encoding="utf8",
+    )
+    (tmp_path / "api.ts").write_text(
+        """export const files = {
+  confirm: (opts: Options) => {
+    const data = {id: opts.id}
+    if (opts.ordinary) {
+      return http.post('/upload/confirm', data)
+    }
+    return http.post('/import/confirm', data)
+  }
+}""", encoding="utf8",
+    )
+    server, _ = web
+    args = {"requirement": "排查文件确认", "max_related": 6}
+    _, result = asyncio.run(server.call_tool("investigate_change_packet", args))
+    assert not result["error"]
+    data = result["data"]
+    requests = [r for r in data["impact"] if r["kind"] == "client_request"]
+    assert {r["path_template"] for r in requests} == {"/upload/confirm", "/import/confirm"}
+    for request in requests:
+        assert request["entry_source_id"] in data["sources"]
+        assert _pairs(request["parameters"]["body"]) == [("id", "opts.id")]
+        [source] = request["parameter_source_ids"]
+        assert "const data" in data["sources"][source]["text"]
+    assert requests[0]["parameter_source_ids"] == requests[1]["parameter_source_ids"]
+    for request in requests:
+        [condition] = request["conditions"]
+        assert (condition["expression"], condition["line"]) == ("opts.ordinary", 4)
+        if request["path_template"] == "/upload/confirm":
+            assert condition["expected"] is True and condition["kind"] == "if"
+        else:
+            assert condition["expected"] is False and condition["kind"] == "early_exit"
+            assert condition["exit_line"] == 5
+        assert all(sid in data["sources"] for sid in request["condition_source_ids"])
+
+
+def _guards(site):
+    return [(c["expression"], c["expected"], c["kind"]) for c in site.conditions]
+
+
+@pytest.mark.parametrize("path", ["api.js", "api.ts"])
+def test_same_line_requests_have_independent_guards(tmp_path, web, path):
+    sites = _sites(tmp_path, web, """function upload(flag) {
+  if (flag) http.post('/upload/confirm', {id: 1}); else http.post('/upload/confirm', {id: 2})
+  return http.post('/upload/confirm', {id: 3})
+}""", path=path)
+    first, second, third = sites
+    assert first.line == second.line and first.column < second.column
+    assert _guards(first) == [("flag", True, "if")]
+    assert _guards(second) == [("flag", False, "else")]
+    assert not third.conditions and third.condition_status == "no_guard_found"
+    assert [_pairs(s.parameters["body"]) for s in sites] == [[("id", str(n))] for n in (1, 2, 3)]
+
+
+def test_nested_if_else_if_and_prior_exit_order(tmp_path, web):
+    sites = _sites(tmp_path, web, """function send(opts) {
+  if (!opts.ready) throw new Error()
+  prepare()
+  if (opts.ordinary) {
+    if (opts.large) return
+    http.post('/upload/confirm')
+  } else if (opts.retry) {
+    http.post('/upload/confirm')
+  } else {
+    http.post('/upload/confirm')
+  }
+}""")
+    first, retry, last = sites
+    base = [("!opts.ready", False, "early_exit")]
+    assert _guards(first) == base + [("opts.ordinary", True, "if"), ("opts.large", False, "early_exit")]
+    assert _guards(retry) == base + [("opts.ordinary", False, "else"), ("opts.retry", True, "if")]
+    assert _guards(last) == base + [("opts.ordinary", False, "else"), ("opts.retry", False, "else")]
+
+
+def test_multiline_ternary_short_circuit_and_vue_offsets(tmp_path, web):
+    first, second = _sites(tmp_path, web, """<template><div/></template>
+<script setup lang="ts">
+const send = (opts: Options) => opts.ready && (
+  opts.ordinary
+    ? request({method: 'POST', url: '/upload/confirm'})
+    : opts.skip || axios.post('/upload/confirm')
+)
+</script>""", path="Page.vue")
+    assert _guards(first) == [("opts.ready", True, "&&"), ("opts.ordinary", True, "ternary")]
+    assert _guards(second) == [
+        ("opts.ready", True, "&&"), ("opts.ordinary", False, "ternary"), ("opts.skip", False, "||"),
+    ]
+    assert [c["line"] for c in second.conditions] == [3, 4, 6]
+
+
+def test_calls_inside_a_test_are_not_guarded_by_their_own_result(tmp_path, web):
+    left, right, nested = _sites(tmp_path, web, """function send() {
+  if (http.post('/upload/confirm') && http.post('/upload/confirm')) {
+    queue(() => http.post('/upload/confirm'))
+  }
+}""")
+    assert not left.conditions and left.condition_status == "no_guard_found"
+    assert _guards(right) == [("http.post('/upload/confirm')", True, "&&")]
+    assert not nested.conditions and nested.condition_status == "no_guard_found"
+
+
+@pytest.mark.parametrize("prior", [
+    "if (flag) save()",
+    "if (flag) { setTimeout(() => { return 1 }) }",
+    "if (flag) { function nested() { return 1 } }",
+])
+def test_non_exiting_if_is_not_an_inverted_guard(tmp_path, web, prior):
+    [site] = _sites(tmp_path, web, "function f() { " + prior + "; return http.post('/upload/confirm') }")
+    assert not site.conditions and site.condition_status == "no_guard_found"
+
+
+@pytest.mark.parametrize("prior", [
+    "if (flag) { if (ready) return }",
+    "if (flag) { return } else { throw new Error() }",
+    "try { if (flag) throw new Error() } catch (err) {}",
+])
+def test_uncertain_exits_never_turn_into_false_guards(tmp_path, web, prior):
+    [site] = _sites(tmp_path, web, "function f() { " + prior + "; return http.post('/upload/confirm') }")
+    assert not site.conditions and site.condition_status == "unresolved"
+
+
+def test_inverse_exit_and_callback_boundary(tmp_path, web):
+    inner, outer = _sites(tmp_path, web, """function send() {
+  if (blocked) return
+  if (ordinary) {
+    queue(() => {
+      if (ready) http.post('/upload/confirm')
+    })
+  } else return
+  http.post('/upload/confirm')
+}""")
+    assert _guards(inner) == [("ready", True, "if")]
+    assert _guards(outer) == [("blocked", False, "early_exit"), ("ordinary", True, "early_exit")]
+
+
+def test_loop_and_oversized_condition_are_explicitly_incomplete(tmp_path, web):
+    loop, long_test = _sites(tmp_path, web, """function send() {
+  for (const file of files) {
+    if (file.ready) http.post('/upload/confirm')
+  }
+  if (""" + "x" * 400 + """) http.post('/upload/confirm')
+}""")
+    assert _guards(loop) == [("file.ready", True, "if")]
+    assert loop.condition_status == "partial"
+    assert long_test.condition_status == "unresolved" and not long_test.conditions
+
+
+def test_mcp_same_source_id_keeps_each_ternary_arm_and_its_parameters(tmp_path, web):
+    (tmp_path / "service.py").write_text(
+        '''@router.post("/upload/confirm")
+def confirm_upload():
+    """普通上传确认"""
+''', encoding="utf8",
+    )
+    (tmp_path / "api.ts").write_text(
+        """export const files = {confirm: (flag) => {
+  return flag ? http.post('/upload/confirm', {id: 1}) : http.post('/upload/confirm', {id: 2})
+}}""", encoding="utf8",
+    )
+    (tmp_path / "Upload.vue").write_text(
+        """<template><button @click="submit">确认</button></template>
+<script setup lang="ts">
+import {files} from './api'
+async function submit() {
+  await files.confirm(flag)
+}
+</script>""", encoding="utf8",
+    )
+    server, _ = web
+    args = {"requirement": "排查普通上传确认", "max_related": 6}
+    _, result = asyncio.run(server.call_tool("investigate_change_packet", args))
+    assert not result["error"]
+    first, second = [r for r in result["data"]["impact"] if r["kind"] == "client_request"]
+    assert first["source_id"] == second["source_id"]
+    assert first["column"] < second["column"]
+    for kind in ("client_usage", "client_control"):
+        links = [r for r in result["data"]["impact"] if r["kind"] == kind]
+        assert [(r["request_line"], r["request_column"]) for r in links] == [
+            (first["line"], first["column"]), (second["line"], second["column"]),
+        ]
+    for row, expected, value in ((first, True, "1"), (second, False, "2")):
+        [condition] = row["conditions"]
+        assert condition["expected"] is expected and condition["expression"] == "flag"
+        assert _pairs(row["parameters"]["body"]) == [("id", value)]
+
+
+def test_request_conditions_skip_missing_witness_without_losing_parameters(tmp_path, web):
+    from myagent_mcp.client_routes import attach_client_evidence
+
+    _, engine = web
+    (tmp_path / "api.ts").write_text(
+        "if (ready) { // " + "x" * 2000 + "\n  http.post('/upload/confirm', {id: 5})\n}",
+        encoding="utf8",
+    )
+    packet = SourcePacket(engine.workspace, max_chars=400)
+    request = {"source_id": packet.add("api.ts", 2, 2, role="client_request")}
+    deadline = time.monotonic() + 5
+    [hit] = _requests(packet, ["api.ts"], "post", "/upload/confirm", deadline, engine.index.tree_sitter,
+                      with_evidence=True)
+    assert _guards(hit[-1]) == [("ready", True, "if")]
+    attach_client_evidence(packet, [("api.ts", request, hit[-1])], deadline)
+    assert _pairs(request["parameters"]["body"]) == [("id", "5")]
+    assert request["conditions_truncated"] and request["condition_status"] == "unresolved"
+    assert not request["conditions"] and not packet.omitted
+
+
+def test_nullish_is_distinct_from_falsy_and_preserves_multiline_tests(tmp_path, web):
+    [site] = _sites(tmp_path, web, """if (
+  /* comment */ ready &&
+  !busy
+) {
+  cached ?? http.post('/upload/confirm')
+}""")
+    assert _guards(site) == [("ready &&\n  !busy", True, "if"), ("cached", "nullish", "??")]
+    assert site.conditions[0]["line"] == 2
+
+
+def test_conditional_dispatch_is_not_labeled_as_unguarded(tmp_path, web):
+    first, second, third = _sites(tmp_path, web, """function send(opts) {
+  http?.post('/upload/confirm')
+  http.post?.('/upload/confirm')
+  if (opts.ready) notify?.(http.post('/upload/confirm'))
+}""")
+    assert first.condition_status == second.condition_status == "unresolved"
+    assert third.condition_status == "partial" and _guards(third) == [("opts.ready", True, "if")]

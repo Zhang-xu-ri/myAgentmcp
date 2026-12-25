@@ -22,7 +22,7 @@ from .change_candidates import (
     sync_async_pair,
 )
 from .change_overrides import collect_overrides
-from .client_routes import collect_clients
+from .client_routes import attach_client_evidence, collect_clients
 from .code_context import SourcePacket
 from .guards import StaleIndexError
 from .model_writes import model_writes, parameter_updates, relations
@@ -1202,7 +1202,7 @@ def _requested_completion(intent, path, name, node, definitions):
     return False
 
 
-def _collect(packet, data, catalog, limit, deadline, runtime, inventory):
+def _collect(packet, data, catalog, limit, deadline, runtime, inventory, *, parameter_queue=None):
     definitions, imports, functions, routes, lookups, mounts, facts, ranked = catalog
     scan = data["scan"]
 
@@ -1377,6 +1377,7 @@ def _collect(packet, data, catalog, limit, deadline, runtime, inventory):
                     runtime,
                     data,
                     entry_source_id=row["source_id"],
+                    parameter_queue=parameter_queue,
                 )
         return
     if not limit:
@@ -1481,7 +1482,7 @@ def _collect(packet, data, catalog, limit, deadline, runtime, inventory):
                     cite("design", "class_policy_candidate", path, stmt.lineno, stmt.end_lineno)
                     break
     if url:
-        collect_clients(packet, method, url, deadline, limit, cite, runtime, data)
+        collect_clients(packet, method, url, deadline, limit, cite, runtime, data, parameter_queue=parameter_queue)
 
     terms = _terms(data["intent"]["clauses"])
     preserve = _terms([p for p in data["intent"]["clauses"] if p["hint"] == "preserve"])
@@ -2209,7 +2210,10 @@ def discover_change(
         if catalog[-1] and (
             not anchors or direct or not any(s in text for text in packet.texts.values() for s in anchors)
         ):
-            _collect(packet, data, catalog, max_related, deadline, runtime, inventory)
+            # Preserve the source budget for all routes, consumers and regression evidence first.
+            parameter_queue = []
+            _collect(packet, data, catalog, max_related, deadline, runtime, inventory, parameter_queue=parameter_queue)
+            attach_client_evidence(packet, parameter_queue, deadline)
         if not data["locations"]:
             keys = list(anchors) or explicit
             for site in literal_sites(packet, keys, deadline, limit=max_related + 1):
@@ -2229,7 +2233,7 @@ def discover_change(
     ids = {s["claim_id"]: labels[s["file_path"], s["line"], s["end_line"]] for s in packet.snippets}
     for group in ("locations", "design", "impact", "baseline_candidates"):
         for item in data[group]:
-            for field in ("inheritance_source_ids", "factory_source_ids"):
+            for field in ("inheritance_source_ids", "factory_source_ids", "parameter_source_ids", "condition_source_ids"):
                 if field in item:
                     item[field] = [ids[s] for s in item[field]]
             for field in ("entry_write", "write"):

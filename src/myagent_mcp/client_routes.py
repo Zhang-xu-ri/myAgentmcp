@@ -18,6 +18,8 @@ from myagent.relationship_inference import (
     javascript_import_targets,
 )
 
+from .client_conditions import attach_conditions, request_conditions
+from .client_parameters import attach_parameters, request_parameters
 from .javascript_callers import _module
 from .javascript_flow import CALLABLES
 from .javascript_parameters import _items, _walk
@@ -34,10 +36,16 @@ def _script(text):
     return "\n" * text.count("\n", 0, chunks[0].start(1)) + chunks[0][1]
 
 
-def _url(expression, prefix=""):
+def _url_parts(expression, prefix=""):
     # Only literal fragments and simple variable segments. Do not evaluate JS.
     parts = []
-    for term in re.split(r"\s*\+\s*", expression.strip()):
+    # A plus inside a quoted query value is not a concatenation operator.
+    masked = _mask_javascript_non_code(expression) if "+" in expression else ""
+    splits = [m.start() for m in re.finditer(r"\+", masked)]
+    start = 0
+    for end in [*splits, len(expression)]:
+        term = expression[start:end].strip()
+        start = end + 1
         if re.fullmatch(r"[\w$]+(?:\.[\w$]+)*", term):
             parts.append(term if term.isdecimal() else "{" + term + "}")
         elif len(term) >= 2 and term[0] in "'\"`" and term[-1] == term[0] and term[0] not in term[1:-1]:
@@ -45,19 +53,24 @@ def _url(expression, prefix=""):
             if term[0] == "`":
                 literal = re.sub(r"\$\{\s*([\w$]+(?:\.[\w$]+)*)\s*\}", r"{\1}", literal)
                 if "${" in literal:
-                    return ""
+                    return "", ""
             parts.append(literal)
         else:
-            return ""
-    path = "".join(parts).split("?", 1)[0].split("#", 1)[0].rstrip("/")
+            return "", ""
+    path, _, query = "".join(parts).partition("#")[0].partition("?")
+    path = path.rstrip("/")
     if "://" in path or path.startswith("//"):
         try:
             path = urlsplit(path).path
         except ValueError:
-            return ""
+            return "", ""
     elif prefix and path:
         path = prefix.rstrip("/") + "/" + path.lstrip("/")
-    return path
+    return path, query
+
+
+def _url(expression, prefix=""):
+    return _url_parts(expression, prefix)[0]
 
 
 def _route_shape(route):
@@ -67,7 +80,7 @@ def _route_shape(route):
         return None
     prefix = re.match(r"(?:api/)?(?:(v\d+)/)?", normalized)
     version = prefix[1] or r"v\d+"
-    path = re.escape(normalized[prefix.end():]).replace(re.escape("{}"), r"(?:\{[\w$.]+\}|\d+)")
+    path = re.escape(normalized[prefix.end():]).replace(re.escape("{}"), r"(\{[\w$.]+\}|\d+)")
     return re.compile(r"/?(?:api/)?(?:" + version + "/)?" + path)
 
 
@@ -144,6 +157,11 @@ class _RequestSite:
     url_line: int
     method_line: int
     evidence_end: int
+    parameters: dict | None = None
+    parameter_spans: tuple = ()
+    conditions: tuple = ()
+    condition_spans: tuple = ()
+    condition_status: str = "unresolved"
 
 
 def _vue_root(packet, path, script, runtime, deadline):
@@ -222,7 +240,7 @@ def _config_fields(config, method):
         return url, verb, fields.get("baseURL")
 
 
-def _syntax_requests(root, method, bindings, shape, deadline):
+def _syntax_requests(root, method, bindings, shape, deadline, *, parameter_route=None):
     visible = {}
     verb_name = method.encode()
     for call in _walk(root):
@@ -265,8 +283,9 @@ def _syntax_requests(root, method, bindings, shape, deadline):
             continue
         if url.end_byte - url.start_byte > 1024:
             continue
-        template = _url(url.text.decode(), prefix)
-        if not shape.fullmatch(template):
+        template, query = _url_parts(url.text.decode(), prefix)
+        matched = shape.fullmatch(template)
+        if not matched:
             continue
         # A same-name parameter in a sibling function must not hide this import.
         line, column = call.start_point.row + 1, call.start_point.column
@@ -278,9 +297,17 @@ def _syntax_requests(root, method, bindings, shape, deadline):
                     visible[key] = bool(_unshadowed(scope, {obj.text: True}, deadline))
                 if not visible[key]:
                     continue
+        parameters, spans = None, ()
+        conditions, condition_spans, status = (), (), "unresolved"
+        if parameter_route is not None:
+            parameters, spans = request_parameters(
+                call, method, url, parameter_route, matched.groups(), query, deadline,
+            )
+            conditions, condition_spans, status = request_conditions(call, deadline)
         yield _RequestSite(
             receiver, line, column, template, url.start_point.row + 1, verb.start_point.row + 1,
             max(url.end_point.row, verb.end_point.row, base.end_point.row if base else 0) + 1,
+            parameters, spans, conditions, condition_spans, status,
         )
 
 
@@ -322,7 +349,9 @@ def _requests(packet, files, method, route, deadline, runtime, *, with_evidence=
         bindings = _client_bindings(path, script, root, deadline)
         masked = None
         if root:
-            sites = _syntax_requests(root, method, bindings, shape, deadline)
+            sites = _syntax_requests(
+                root, method, bindings, shape, deadline, parameter_route=route if with_evidence else None,
+            )
         else:
             masked = _mask_javascript_non_code(script).split("\n")
             sites = _lexical_requests(script, masked, method, bindings, shape, deadline)
@@ -445,7 +474,18 @@ def _list_region(packet, path, heading):
         return
 
 
-def collect_clients(packet, method, route, deadline, limit, cite, runtime, data, *, entry_source_id=None):
+def attach_client_evidence(packet, pending, deadline):
+    """Preserve the budget for all request arguments before adding branch evidence."""
+    for path, request, site in pending:
+        if site.parameters is not None:
+            attach_parameters(packet, path, request, site, deadline)
+    for path, request, site in pending:
+        attach_conditions(packet, path, request, site, deadline)
+
+
+def collect_clients(
+    packet, method, route, deadline, limit, cite, runtime, data, *, entry_source_id=None, parameter_queue=None,
+):
     intent = data["intent"]
     files = [
         p for p in packet.files if p.endswith((".vue", ".ts", ".js", ".jsx", ".tsx")) and not is_test_path(p)
@@ -492,17 +532,22 @@ def collect_clients(packet, method, route, deadline, limit, cite, runtime, data,
             )
             if button:
                 row["handler"] = handler
+                if kind == "client_usage":
+                    button.update(request_source_id=row["request_source_id"], request_line=row["request_line"],
+                                  request_column=row["request_column"])
         return row
 
+    pending = []
     requests = _requests(packet, files, method, route, deadline, runtime, with_evidence=True)
     for api, line, owner, key, receiver, site in requests:
         request = show(
-            "client_request", api, line, method=method, path_template=site.path_template,
+            "client_request", api, line, column=site.column, method=method, path_template=site.path_template,
             url_line=site.url_line, method_line=site.method_line, require_end=site.evidence_end,
             **({"member": key} if key else {}),
         )
         if not request:
             break
+        pending.append((api, request, site))
         if owner and owner[2]:
             symbol, start, end = owner[2]
             cite(
@@ -527,7 +572,11 @@ def collect_clients(packet, method, route, deadline, limit, cite, runtime, data,
         for path, at, binding in _consumers(
             packet, pages, api, owner, key, receiver, runtime, deadline, data["scan"]
         ):
-            meta = {"request_source_id": request["source_id"], "member": key, "basis": "lexical_only"}
+            # Two branches on a single line may share the same source snippet.
+            meta = {
+                "request_source_id": request["source_id"], "request_line": line, "request_column": site.column,
+                "member": key, "basis": "lexical_only",
+            }
             if binding:
                 exported = packet.add(api, owner[1], owner[1], role="client_export")
                 imported = packet.add(path, binding[1], binding[2], role="client_import")
@@ -548,4 +597,11 @@ def collect_clients(packet, method, route, deadline, limit, cite, runtime, data,
             if show("client_usage", path, at, **meta):
                 shown += 1
             if shown >= limit:
-                return
+                break
+        if shown >= limit:
+            break
+
+    if parameter_queue is not None:
+        parameter_queue.extend(pending)
+    else:
+        attach_client_evidence(packet, pending, deadline)
