@@ -735,3 +735,238 @@ def test_conditional_dispatch_is_not_labeled_as_unguarded(tmp_path, web):
 }""")
     assert first.condition_status == second.condition_status == "unresolved"
     assert third.condition_status == "partial" and _guards(third) == [("opts.ready", True, "if")]
+
+
+def _upload_project(tmp_path, pages, *, signature="(opts: Options)", condition="opts.ordinary", setup=""):
+    (tmp_path / "service.py").write_text(
+        '''router = APIRouter()
+@router.post('/upload/confirm')
+def confirm_upload():
+    """普通上传确认"""
+@router.post('/import/confirm')
+def confirm_import():
+    """知识库导入确认"""
+''', encoding="utf8",
+    )
+    (tmp_path / "api.ts").write_text(
+        """export const files = {
+  confirm: SIGNATURE => {
+    SETUP
+    if (GUARD) return http.post('/upload/confirm', opts)
+    return http.post('/import/confirm', opts)
+  }
+}
+""".replace("SIGNATURE", signature).replace("GUARD", condition).replace("SETUP", setup),
+        encoding="utf8",
+    )
+    for name, body in pages.items():
+        (tmp_path / name).write_text(
+            """<template><button @click="send">确认</button></template>
+<script setup lang="ts">
+import {files as api} from './api'
+async function send() {
+  BODY
+}
+</script>""".replace("BODY", body), encoding="utf8",
+        )
+
+
+def _upload_rows(web, action="普通上传确认", limit=6):
+    server, _ = web
+    args = {"requirement": f"新增上传撤回，参考{action}，在我的上传页面增加按钮", "max_related": limit}
+    _, result = asyncio.run(server.call_tool("investigate_change_packet", args))
+    assert not result["error"]
+    data = result["data"]
+    rows = [r for r in data["impact"] if r["kind"].startswith("client_")]
+    return data["sources"], rows[0], [r for r in rows if r["kind"] == "client_usage"], [
+        r for r in rows if r["kind"] == "client_control"
+    ]
+
+
+def test_vue_callers_are_filtered_by_their_own_boolean_argument(tmp_path, web):
+    _upload_project(tmp_path, {
+        "Dynamic.vue": "await api.confirm({ordinary: form.mode})",
+        "Upload.vue": "await api.confirm({ordinary: true, fileId: row.id})",
+        "Knowledge.vue": "const options = {ordinary: false}\n  await api.confirm(options)",
+    })
+    for action, expected, value in [
+        ("普通上传确认", "Upload.vue", True), ("知识库导入确认", "Knowledge.vue", False),
+    ]:
+        sources, request, usages, controls = _upload_rows(web, action)
+        assert [(sources[r["source_id"]]["file_path"], r["branch_match"]) for r in usages] == [
+            (expected, "matched"), ("Dynamic.vue", "unknown"),
+        ]
+        assert usages[0]["argument_values"] == {"opts.ordinary": value}
+        assert request["excluded_usage_count"] == 1
+        assert [sources[r["source_id"]]["file_path"] for r in controls] == [expected, "Dynamic.vue"]
+        assert [r["branch_match"] for r in controls] == ["matched", "unknown"]
+        assert usages[0]["identity_unverified"]
+        assert all(sid in sources for sid in usages[0].get("argument_source_ids", []))
+    sources, _, usages, _ = _upload_rows(web, limit=2)
+    assert [sources[r["source_id"]]["file_path"] for r in usages] == ["Upload.vue"]
+
+
+def test_two_vue_calls_on_one_line_use_separate_slots_and_columns(tmp_path, web):
+    _upload_project(tmp_path, {
+        "Both.vue": "api.confirm(1, true); api.confirm(2, false)",
+    }, signature="(opts: number, ordinary: boolean)", condition="ordinary")
+    _, _, [first], [button] = _upload_rows(web)
+    _, _, [second], _ = _upload_rows(web, "知识库导入确认")
+    assert first["line"] == second["line"] and first["column"] < second["column"]
+    assert button["usage_column"] == first["column"]
+    assert first["argument_values"] == {"ordinary": True}
+    assert second["argument_values"] == {"ordinary": False}
+
+
+def test_local_shorthand_negation_and_boolean_combinations(tmp_path, web):
+    _upload_project(tmp_path, {
+        "Accepted.vue": "const ordinary = true\n  api.confirm(\n    {ordinary, blocked: false, bypass: false}\n  )",
+        "Rejected.vue": "api.confirm({ordinary: true, blocked: true, bypass: false})",
+        "Dynamic.vue": "api.confirm({ordinary: true, blocked: mode, bypass: false})",
+        "Bypass.vue": "api.confirm({ordinary: false, blocked: true, bypass: true})",
+    }, signature="opts", condition="(opts.ordinary && !opts.blocked) || opts.bypass")
+    sources, _, usages, _ = _upload_rows(web)
+    assert {sources[r["source_id"]]["file_path"]: r["branch_match"] for r in usages} == {
+        "Accepted.vue": "matched", "Bypass.vue": "matched", "Dynamic.vue": "unknown",
+    }
+
+
+@pytest.mark.parametrize("setup", [
+    "opts.ordinary = !opts.ordinary", "change(opts)", "const alias = opts; alias.ordinary = true",
+    "const alias = opts || {}; alias.ordinary = true",
+])
+def test_wrapper_changes_do_not_exclude_candidates(tmp_path, web, setup):
+    _upload_project(tmp_path, {"Page.vue": "api.confirm({ordinary: false})"}, setup=setup)
+    _, _, [usage], _ = _upload_rows(web)
+    assert usage["branch_match"] == "unknown"
+
+
+def test_dynamic_mutated_and_ambiguous_arguments_remain_candidates(tmp_path, web):
+    _upload_project(tmp_path, {
+        "Mutated.vue": "const obj = {ordinary: false}; obj.ordinary = mode; api.confirm(obj)",
+        "Spread.vue": "api.confirm({ordinary: false, ...extra})",
+        "Duplicate.vue": "api.confirm({ordinary: true, ordinary: false})",
+        "Dynamic.vue": "api.confirm(loadOptions())",
+        "Args.vue": "api.confirm(...args)",
+    })
+    _, _, usages, _ = _upload_rows(web)
+    assert len(usages) == 5 and all(r["branch_match"] == "unknown" for r in usages)
+
+
+def test_same_route_binds_each_vue_call_only_to_its_own_branch(tmp_path, web):
+    _upload_project(tmp_path, {"Both.vue": "api.confirm(true); api.confirm(false)"})
+    (tmp_path / "api.ts").write_text(
+        """export const files = {
+  confirm: (flag: boolean) => flag ? http.post('/upload/confirm', {kind: 1}) : http.post('/upload/confirm', {kind: 2})
+}""", encoding="utf8",
+    )
+    _, _, usages, controls = _upload_rows(web)
+    assert [u["argument_values"] for u in usages] == [{"flag": True}, {"flag": False}]
+    assert usages[0]["request_column"] < usages[1]["request_column"]
+    assert usages[0]["column"] < usages[1]["column"]
+    assert [(u["column"], u["request_column"]) for u in usages] == [
+        (b["usage_column"], b["request_column"]) for b in controls
+    ]
+
+
+def test_setup_scope_and_argument_evidence_reach_mcp(tmp_path, web):
+    _upload_project(tmp_path, {})
+    (tmp_path / "Setup.vue").write_text(
+        """<script setup lang="ts">
+import {files as upload} from './api'
+const config = {
+  ordinary: true,
+  other: form.value
+}
+upload.confirm(
+  config
+)
+</script>""", encoding="utf8",
+    )
+    sources, _, [usage], _ = _upload_rows(web, limit=2)
+    assert usage["branch_match"] == "matched"
+    assert usage["argument_values"] == {"opts.ordinary": True}
+    evidence = [sources[sid] for sid in usage["argument_source_ids"]]
+    assert any(s["file_path"] == "Setup.vue" and "ordinary: true" in s["text"] for s in evidence)
+    assert any(s["file_path"] == "api.ts" and "opts: Options" in s["text"] for s in evidence)
+
+
+def test_negative_switches_and_dynamic_logic_preserve_unknown_calls(tmp_path, web):
+    _upload_project(tmp_path, {
+        "Ok.vue": "const disabled = false; api.confirm({disabled})",
+        "Skip.vue": "api.confirm({disabled: true})",
+        "Unknown.vue": "api.confirm({disabled: input})",
+    }, condition="!opts.disabled")
+    sources, _, usages, _ = _upload_rows(web)
+    assert [(sources[u["source_id"]]["file_path"], u["branch_match"]) for u in usages] == [
+        ("Ok.vue", "matched"), ("Unknown.vue", "unknown"),
+    ]
+
+
+def test_dynamic_boolean_combinations_use_only_proven_conflicts(tmp_path, web):
+    _upload_project(tmp_path, {
+        "Yes.vue": "api.confirm({ordinary: true, ready: true})",
+        "Skip.vue": "api.confirm({ordinary: false, ready: form.ready})",
+        "Maybe.vue": "api.confirm({ordinary: true, ready: form.ready})",
+    }, condition="opts.ordinary && opts.ready")
+    sources, _, usages, _ = _upload_rows(web)
+    assert [(sources[u["source_id"]]["file_path"], u["branch_match"]) for u in usages] == [
+        ("Yes.vue", "matched"), ("Maybe.vue", "unknown"),
+    ]
+
+
+def test_missing_argument_evidence_degrades_to_candidate(tmp_path, web):
+    _upload_project(tmp_path, {})
+    (tmp_path / "Large.vue").write_text(
+        """<script setup>
+import {files} from './api'
+const options = {ordinary: true, notes: '""" + "z" * 1800 + """'}
+files.confirm(options)
+</script>""", encoding="utf8",
+    )
+    _, request, [usage], _ = _upload_rows(web)
+    assert request["condition_status"] == "guarded"
+    assert usage["branch_match"] == "unknown" and "argument_values" not in usage
+
+
+@pytest.mark.parametrize("condition,body", [
+    ("(opts.ordinary && opts.no) === false", "api.confirm({ordinary: form.mode, no: false})"),
+    ("opts.ordinary !== true", "api.confirm({ordinary: form.mode || true})"),
+    ("opts.ordinary", "const obj = {ordinary: false}; update(); api.confirm(obj); function update(){obj.ordinary=true}"),
+])
+def test_indeterminate_js_values_cannot_discard_either_branch(tmp_path, web, condition, body):
+    _upload_project(tmp_path, {"Page.vue": body}, condition=condition)
+    for action in ("普通上传确认", "知识库导入确认"):
+        _, request, [usage], _ = _upload_rows(web, action)
+        assert "excluded_usage_count" not in request and usage["branch_match"] == "unknown"
+
+
+def test_oversized_guard_is_not_used_to_exclude_a_caller(tmp_path, web):
+    _upload_project(tmp_path, {"Page.vue": "api.confirm({ordinary: false})"})
+    (tmp_path / "api.ts").write_text(
+        """export const files = {confirm: (opts) => {
+  if (opts.ordinary) { // """ + "x" * 2000 + """
+    return http.post('/upload/confirm', opts)
+  }
+}}""", encoding="utf8",
+    )
+    _, request, [usage], _ = _upload_rows(web)
+    assert request["condition_status"] == "unresolved" and "excluded_usage_count" not in request
+    assert usage["branch_match"] == "unknown"
+
+
+def test_local_negation_and_multiline_strict_guards(tmp_path, web):
+    _upload_project(tmp_path, {
+        "Send.vue": "const disabled = false; api.confirm({ordinary: !disabled})",
+        "Skip.vue": "const disabled = true; api.confirm({ordinary: !disabled})",
+    }, condition="opts.ordinary ===\n       true")
+    sources, _, [usage], _ = _upload_rows(web)
+    assert sources[usage["source_id"]]["file_path"] == "Send.vue"
+    assert usage["branch_match"] == "matched" and usage["argument_values"] == {"opts.ordinary": True}
+
+
+def test_mutating_default_does_not_reuse_initial_argument(tmp_path, web):
+    _upload_project(tmp_path, {"Page.vue": "api.confirm({ordinary: false})"},
+                    signature="(opts, changed = (opts.ordinary = true))")
+    _, request, [usage], _ = _upload_rows(web)
+    assert "excluded_usage_count" not in request and usage["branch_match"] == "unknown"

@@ -18,8 +18,9 @@ from myagent.relationship_inference import (
     javascript_import_targets,
 )
 
+from .client_arguments import BranchMatch, UsageEvidence, branch_plan, match_arguments
 from .client_conditions import attach_conditions, request_conditions
-from .client_parameters import attach_parameters, request_parameters
+from .client_parameters import attach_parameters, evidence_plan, request_parameters
 from .javascript_callers import _module
 from .javascript_flow import CALLABLES
 from .javascript_parameters import _items, _walk
@@ -420,11 +421,49 @@ def _consumers(packet, files, api, owner, key, receiver, runtime, deadline, scan
                 continue
         elif "import " in script or "export " in packet.texts[api]:
             continue
-        name = binding[0] if binding else receiver
-        use = re.compile(r"(?<![\w$.])" + re.escape(name + "." + key) + r"\s*\(")
+        if binding:
+            # _imported verified the local name and cached the script tree.
+            root = packet.js_binding_trees[path].root_node
+            for call in _walk(root):
+                if time.monotonic() >= deadline:
+                    return
+                if call.type != "call_expression":
+                    continue
+                fn = call.child_by_field_name("function")
+                args = call.child_by_field_name("arguments")
+                if not fn or fn.type != "member_expression" or not args or args.type != "arguments":
+                    continue
+                obj, prop = fn.child_by_field_name("object"), fn.child_by_field_name("property")
+                if (obj and obj.type == "identifier" and obj.text == binding[0].encode()
+                        and prop and prop.text == key.encode()):
+                    yield path, call.start_point.row + 1, binding, call
+            continue
+        use = re.compile(r"(?<![\w$.])" + re.escape(receiver + "." + key) + r"\s*\(")
         for line, text in enumerate(_mask_javascript_non_code(script).split("\n"), 1):
             if use.search(text):
-                yield path, line, binding
+                yield path, line, None, None
+
+
+def _branch_consumers(packet, consumers, api, plan, request, deadline):
+    """Prefer known matches within a bounded window, without dropping unknown calls."""
+    deferred = []
+    for path, line, binding, call in consumers:
+        match = match_arguments(plan, call, deadline)
+        if match.values and (evidence_plan(packet, path, match.spans, deadline) is None
+                             or evidence_plan(packet, api, match.formal_spans, deadline) is None):
+            match = BranchMatch("unknown", {})
+        if match.status == "excluded":
+            request["excluded_usage_count"] = request.get("excluded_usage_count", 0) + 1
+            continue
+        candidate = path, line, binding, call, match
+        if plan and match.status == "unknown":
+            deferred.append(candidate)
+            if len(deferred) >= 16:
+                yield from deferred
+                deferred.clear()
+        else:
+            yield candidate
+    yield from deferred
 
 
 def _control(packet, path, line):
@@ -476,11 +515,15 @@ def _list_region(packet, path, heading):
 
 def attach_client_evidence(packet, pending, deadline):
     """Preserve the budget for all request arguments before adding branch evidence."""
-    for path, request, site in pending:
+    requests = [item for item in pending if not isinstance(item, UsageEvidence)]
+    for path, request, site in requests:
         if site.parameters is not None:
             attach_parameters(packet, path, request, site, deadline)
-    for path, request, site in pending:
+    for path, request, site in requests:
         attach_conditions(packet, path, request, site, deadline)
+    for item in pending:
+        if isinstance(item, UsageEvidence):
+            item.attach(packet, deadline)
 
 
 def collect_clients(
@@ -516,6 +559,7 @@ def collect_clients(
                 region = _list_region(packet, path, heading)
                 if region:
                     row["list_source_id"] = region
+        button = None
         if row and control:
             _, handler, at, event = control
             button = cite(
@@ -534,13 +578,15 @@ def collect_clients(
                 row["handler"] = handler
                 if kind == "client_usage":
                     button.update(request_source_id=row["request_source_id"], request_line=row["request_line"],
-                                  request_column=row["request_column"])
-        return row
+                                  request_column=row["request_column"], branch_match=row["branch_match"])
+                    if "column" in row:
+                        button["usage_column"] = row["column"]
+        return row, button
 
     pending = []
     requests = _requests(packet, files, method, route, deadline, runtime, with_evidence=True)
     for api, line, owner, key, receiver, site in requests:
-        request = show(
+        request, _ = show(
             "client_request", api, line, column=site.column, method=method, path_template=site.path_template,
             url_line=site.url_line, method_line=site.method_line, require_end=site.evidence_end,
             **({"member": key} if key else {}),
@@ -569,13 +615,16 @@ def collect_clients(
             (p for p in files if p.endswith(".vue") and "." + key in packet.texts[p]),
             key=lambda p: not _page_label(packet, p, intent),
         )
-        for path, at, binding in _consumers(
-            packet, pages, api, owner, key, receiver, runtime, deadline, data["scan"]
-        ):
+        plan = None
+        if owner and site.conditions and evidence_plan(packet, api, site.condition_spans, deadline) is not None:
+            root = packet.js_binding_trees[api].root_node
+            plan = branch_plan(_request_function(root, line, site.column, deadline), site, deadline)
+        consumers = _consumers(packet, pages, api, owner, key, receiver, runtime, deadline, data["scan"])
+        for path, at, binding, call, match in _branch_consumers(packet, consumers, api, plan, request, deadline):
             # Two branches on a single line may share the same source snippet.
             meta = {
                 "request_source_id": request["source_id"], "request_line": line, "request_column": site.column,
-                "member": key, "basis": "lexical_only",
+                "member": key, "basis": "lexical_only", "branch_match": "unknown",
             }
             if binding:
                 exported = packet.add(api, owner[1], owner[1], role="client_export")
@@ -593,8 +642,12 @@ def collect_clients(
                     import_source_id=imported,
                     export_source_id=exported,
                     receiver=binding[0],
+                    column=call.start_point.column,
                 )
-            if show("client_usage", path, at, **meta):
+            usage, button = show("client_usage", path, at, **meta)
+            if usage:
+                if match.values:
+                    pending.append(UsageEvidence(api, request, path, usage, button, match))
                 shown += 1
             if shown >= limit:
                 break

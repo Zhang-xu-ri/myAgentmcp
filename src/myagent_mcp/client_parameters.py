@@ -32,14 +32,20 @@ def _returned_argument(parent, owner):
     return True
 
 
-def _local_values(call, deadline):
+def _local_values(call, deadline, *, script_setup=False):
     """Only preceding block-scoped initializers in the current function."""
     node, blocks = call.parent, set()
     while node and node.type not in CALLABLES:
+        if script_setup and node.type == "program":
+            blocks.add(node)
+            break
         if node.type == "statement_block":
             blocks.add(node)
         node = node.parent
-    if not node or not blocks or not (body := node.child_by_field_name("body")):
+    if not node or not blocks:
+        return {}
+    body = node if node.type == "program" else node.child_by_field_name("body")
+    if not body:
         return {}
 
     values = {}
@@ -48,6 +54,11 @@ def _local_values(call, deadline):
             return {}
         if ref.start_byte >= call.end_byte:
             break
+        if script_setup and ref.type == "call_expression" and ref.start_byte < call.start_byte and values:
+            # A call to a hoisted helper may have changed a local object even
+            # when its definition occurs after the Vue call being analyzed.
+            values = {key: value for key, value in values.items()
+                      if value.type in ("true", "false") and value.parent.parent.child(0).type == "const"}
         if ref.type not in ("identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern"):
             continue
         name = ref.text.decode()
@@ -63,10 +74,16 @@ def _local_values(call, deadline):
             continue
         if ref.start_byte >= call.start_byte:
             # A sibling argument can still mutate the object, e.g. params: edit(data).
-            while parent != call and parent.type in (
-                "arguments", "object", "pair", "member_expression", "template_substitution",
-                "template_string", "binary_expression", "parenthesized_expression",
-            ):
+            while parent != call:
+                if parent.type == "unary_expression":
+                    operator = parent.child_by_field_name("operator")
+                    if not script_setup or not operator or operator.text != b"!":
+                        break
+                elif parent.type not in (
+                    "arguments", "object", "pair", "member_expression", "template_substitution",
+                    "template_string", "binary_expression", "parenthesized_expression",
+                ):
+                    break
                 parent = parent.parent
             if parent == call:
                 continue
@@ -213,8 +230,8 @@ def request_parameters(call, method, url, route, captures, query, deadline):
     return params, tuple(sorted(spans))
 
 
-def evidence_sources(packet, path, source_id, spans, role, deadline):
-    """Return additional claims, or None when the required ranges do not fit."""
+def evidence_plan(packet, path, spans, deadline):
+    """Check the source budget without consuming it or creating claims."""
     lines = packet.files[path][1]
     missing = []
     sources = {}
@@ -237,6 +254,15 @@ def evidence_sources(packet, path, source_id, spans, role, deadline):
                 missing[-1][1] = n
             else:
                 missing.append([n, n])
+    return missing, sources
+
+
+def evidence_sources(packet, path, source_id, spans, role, deadline):
+    """Return additional claims, or None when the required ranges do not fit."""
+    plan = evidence_plan(packet, path, spans, deadline)
+    if plan is None:
+        return None
+    missing, sources = plan
     for start, end in missing:
         claim = packet.add(path, start, end, role=role)
         if not claim or not any(s["claim_id"] == claim and s["end_line"] >= end for s in packet.snippets):

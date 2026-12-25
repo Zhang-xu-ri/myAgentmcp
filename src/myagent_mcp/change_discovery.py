@@ -2233,7 +2233,10 @@ def discover_change(
     ids = {s["claim_id"]: labels[s["file_path"], s["line"], s["end_line"]] for s in packet.snippets}
     for group in ("locations", "design", "impact", "baseline_candidates"):
         for item in data[group]:
-            for field in ("inheritance_source_ids", "factory_source_ids", "parameter_source_ids", "condition_source_ids"):
+            for field in (
+                "inheritance_source_ids", "factory_source_ids", "parameter_source_ids",
+                "condition_source_ids", "argument_source_ids",
+            ):
                 if field in item:
                     item[field] = [ids[s] for s in item[field]]
             for field in ("entry_write", "write"):
