@@ -2,15 +2,25 @@
 
 import re
 import time
+from dataclasses import dataclass
 from pathlib import PurePosixPath
+from urllib.parse import urlsplit
 
 from myagent.code_index import _vue_fallback_event_observations
 from myagent.javascript_aliases import _mask_javascript_non_code
 from myagent.path_classification import is_test_path
+from myagent.relationship_inference import (
+    HTTP_METHODS,
+    _http_method_literal,
+    _is_cache_receiver,
+    _is_http_client,
+    javascript_http_client_prefixes,
+    javascript_import_targets,
+)
 
 from .javascript_callers import _module
 from .javascript_flow import CALLABLES
-from .javascript_parameters import _walk
+from .javascript_parameters import _items, _walk
 from .nearby_calls import _matches_module, _unshadowed
 from .source_aliases import source_aliases
 
@@ -24,20 +34,41 @@ def _script(text):
     return "\n" * text.count("\n", 0, chunks[0].start(1)) + chunks[0][1]
 
 
-def _url(expression):
+def _url(expression, prefix=""):
     # Only literal fragments and simple variable segments. Do not evaluate JS.
     parts = []
     for term in re.split(r"\s*\+\s*", expression.strip()):
         if re.fullmatch(r"[\w$]+(?:\.[\w$]+)*", term):
-            parts.append("{}")
+            parts.append(term if term.isdecimal() else "{" + term + "}")
         elif len(term) >= 2 and term[0] in "'\"`" and term[-1] == term[0] and term[0] not in term[1:-1]:
             literal = term[1:-1]
             if term[0] == "`":
-                literal = re.sub(r"\$\{[\w$.]+\}", "{}", literal)
+                literal = re.sub(r"\$\{\s*([\w$]+(?:\.[\w$]+)*)\s*\}", r"{\1}", literal)
+                if "${" in literal:
+                    return ""
             parts.append(literal)
         else:
             return ""
-    return "".join(parts).split("?")[0].rstrip("/")
+    path = "".join(parts).split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    if "://" in path or path.startswith("//"):
+        try:
+            path = urlsplit(path).path
+        except ValueError:
+            return ""
+    elif prefix and path:
+        path = prefix.rstrip("/") + "/" + path.lstrip("/")
+    return path
+
+
+def _route_shape(route):
+    """Allow omitted API/version prefixes, never arbitrary suffixes or conflicting versions."""
+    normalized = re.sub(r"<[^>]+>|\{[^}]+\}", "{}", route).strip("/")
+    if not normalized or normalized == "{}":
+        return None
+    prefix = re.match(r"(?:api/)?(?:(v\d+)/)?", normalized)
+    version = prefix[1] or r"v\d+"
+    path = re.escape(normalized[prefix.end():]).replace(re.escape("{}"), r"(?:\{[\w$.]+\}|\d+)")
+    return re.compile(r"/?(?:api/)?(?:" + version + "/)?" + path)
 
 
 def _request_function(root, line, column, deadline):
@@ -104,51 +135,211 @@ def _client_contract(root, value):
             return symbol, stmt.start_point.row + 1, stmt.end_point.row + 1
 
 
-def _requests(packet, files, method, route, deadline, runtime):
-    normalized = re.sub(r"<[^>]+>|\{[^}]+\}", "{}", route).strip("/")
-    if not normalized or normalized == "{}":
+@dataclass(frozen=True)
+class _RequestSite:
+    receiver: str
+    line: int
+    column: int
+    path_template: str
+    url_line: int
+    method_line: int
+    evidence_end: int
+
+
+def _vue_root(packet, path, script, runtime, deadline):
+    if not runtime or not runtime.can_parse("typescript") or time.monotonic() >= deadline:
         return
-    # Only peel off conventional API/version prefixes. Keep the application scope
-    # to avoid conflating e.g. /shop/loans/{}/confirm and /staff/loans/{}/confirm.
-    suffix = "/" + re.sub(r"^(?:api/)?(?:v\d+/)?", "", normalized)
-    shape = re.compile(re.escape(suffix).replace(re.escape("{}"), r"(?:\{\}|\d+)") + r"$")
+    try:
+        if path not in packet.js_binding_trees:
+            source = script.encode("utf8")
+            if len(source) > 256000 or source.count(b"\n") > 6000:
+                return
+            packet.js_binding_trees[path] = runtime._package.get_parser("typescript").parse(source)
+        root = packet.js_binding_trees[path].root_node
+    except (ValueError, RuntimeError, OSError, AttributeError, ImportError):
+        return
+    if not root.has_error:
+        return root
+
+
+def _client_name(name):
+    name = name.lower().lstrip("$")
+    return _is_http_client([name]) and not _is_cache_receiver(name)
+
+
+def _client_bindings(path, script, root, deadline):
+    """Map clients to their base paths. None excludes a known non-HTTP binding."""
+    targets = javascript_import_targets(path, script) if "import" in script or "require" in script else {}
+    clients = {}
+    for local, target in targets.items():
+        # Parent directories like src/api/ are not evidence for ./cache.
+        leaf = re.split(r"[./]", target.removesuffix(".default"))[-1]
+        known = _client_name(leaf) or (_client_name(local) and not _is_cache_receiver(leaf.lower()))
+        clients[local] = "" if known else None
+    if root and (".create" in script or ".extend" in script):
+        clients.update(javascript_http_client_prefixes(script))
+    if not root:
+        return clients
+    for stmt in root.named_children:
+        if time.monotonic() >= deadline:
+            break
+        decl = stmt.child_by_field_name("declaration") if stmt.type == "export_statement" else stmt
+        if not decl or decl.type not in ("lexical_declaration", "variable_declaration"):
+            continue
+        for var in decl.named_children:
+            name, value = var.child_by_field_name("name"), var.child_by_field_name("value")
+            if not name or name.type != "identifier" or not value:
+                continue
+            local = name.text.decode()
+            if value.type == "object":
+                clients[local] = None
+            elif value.type == "new_expression":
+                ctor = value.child_by_field_name("constructor")
+                clients[local] = "" if ctor and _client_name(ctor.text.decode()) else None
+            elif value.type == "call_expression":
+                fn = value.child_by_field_name("function")
+                if fn and fn.text == b"axios.create":
+                    clients.setdefault(local, "")
+    return clients
+
+
+def _config_fields(config, method):
+    """Only accept an explicit top-level URL and verb with no ambiguous overrides."""
+    fields = {}
+    for prop in _items(config):
+        key = prop.child_by_field_name("key")
+        if not key or key.type not in ("property_identifier", "string"):
+            if prop.type == "shorthand_property_identifier" and prop.text not in (b"method", b"url", b"baseURL"):
+                continue
+            return
+        name = key.text.decode().strip("'\"")
+        if name in ("method", "url", "baseURL"):
+            if name in fields or prop.type != "pair":
+                return
+            fields[name] = prop.child_by_field_name("value")
+    verb, url = fields.get("method"), fields.get("url")
+    if verb and url and _http_method_literal(verb.text.decode()) == method:
+        return url, verb, fields.get("baseURL")
+
+
+def _syntax_requests(root, method, bindings, shape, deadline):
+    visible = {}
+    verb_name = method.encode()
+    for call in _walk(root):
+        if time.monotonic() >= deadline:
+            return
+        if call.type != "call_expression":
+            continue
+        fn = call.child_by_field_name("function")
+        args = call.child_by_field_name("arguments")
+        if not fn or not args or args.type != "arguments":
+            continue
+        prop = fn.child_by_field_name("property")
+        if prop and prop.text not in (verb_name, b"request"):
+            continue
+        obj = fn.child_by_field_name("object") if prop else fn
+        if not obj or obj.type not in ("identifier", "member_expression"):
+            continue
+        receiver = obj.text.decode().rsplit(".", 1)[-1]
+        prefix = "" if _client_name(receiver) else None
+        if obj.type == "identifier":
+            prefix = bindings.get(receiver, prefix)
+        if prefix is None:
+            continue
+        first = next((a for a in args.named_children if a.type != "comment"), None)
+        if not first:
+            continue
+        base = None
+        if prop and prop.text == verb_name:
+            url, verb = first, prop
+        elif first.type == "object" and (not prop or prop.text == b"request"):
+            fields = _config_fields(first, method)
+            if not fields:
+                continue
+            url, verb, base = fields
+            if base:
+                if base.type not in ("string", "template_string"):
+                    continue
+                prefix = _url(base.text.decode())
+        else:
+            continue
+        if url.end_byte - url.start_byte > 1024:
+            continue
+        template = _url(url.text.decode(), prefix)
+        if not shape.fullmatch(template):
+            continue
+        # A same-name parameter in a sibling function must not hide this import.
+        line, column = call.start_point.row + 1, call.start_point.column
+        if obj.type == "identifier":
+            scope = _request_function(root, line, column, deadline)
+            if scope:
+                key = (scope.id, receiver)
+                if key not in visible:
+                    visible[key] = bool(_unshadowed(scope, {obj.text: True}, deadline))
+                if not visible[key]:
+                    continue
+        yield _RequestSite(
+            receiver, line, column, template, url.start_point.row + 1, verb.start_point.row + 1,
+            max(url.end_point.row, verb.end_point.row, base.end_point.row if base else 0) + 1,
+        )
+
+
+def _lexical_requests(script, masked, method, bindings, shape, deadline):
+    """Retain single-line evidence when a complete syntax tree is unavailable."""
     match_call = re.compile(
         r"\b([\w$]+)\." + re.escape(method) + r"(?:<[^\n]{1,160}>)?\s*\(\s*([^,\n)]{1,360})"
     )
+    for i, line in enumerate(script.split("\n"), 1):
+        if time.monotonic() >= deadline:
+            return
+        for call in match_call.finditer(line):
+            if not masked[i - 1][call.start() :].startswith(call[1] + "." + method):
+                continue
+            prefix = bindings.get(call[1], "" if _client_name(call[1]) else None)
+            if prefix is not None and shape.fullmatch(template := _url(call[2], prefix)):
+                yield _RequestSite(call[1], i, len(line[: call.start()].encode()), template, i, i, i)
+
+
+def _requests(packet, files, method, route, deadline, runtime, *, with_evidence=False):
+    """Keep the original five fields for callers that only need the binding."""
+    method = method.lower()
+    shape = _route_shape(route)
+    if not shape or method not in HTTP_METHODS:
+        return
+    candidate = re.compile(r"\.\s*" + re.escape(method) + r"\b|\bmethod\b")
     for path in files:
         if time.monotonic() >= deadline:
             return
         source = packet.texts[path]
-        if "." + method not in source:
+        if not candidate.search(source):
             continue
-        script = _script(source) if path.endswith(".vue") else source
-        masked = _mask_javascript_non_code(script).split("\n")
-        for i, line in enumerate(script.split("\n"), 1):
-            if time.monotonic() >= deadline:
-                return
-            for call in match_call.finditer(line):
-                if not masked[i - 1][call.start() :].startswith(call[1] + "." + method):
-                    continue
-                if not shape.search(_url(call[2])):
-                    continue
-                owner, key = _wrapper(packet, path, i, len(line[: call.start()].encode()), runtime, deadline)
-                if (
-                    not key
-                    and "export " not in script
-                    and (bare := re.match(r"^\s*([\w$]+)\s*:", masked[i - 1]))
-                ):
+        if path.endswith(".vue"):
+            script = _script(source)
+            root = _vue_root(packet, path, script, runtime, deadline)
+        else:
+            script = source
+            root = _module(packet, path, runtime, deadline)
+        bindings = _client_bindings(path, script, root, deadline)
+        masked = None
+        if root:
+            sites = _syntax_requests(root, method, bindings, shape, deadline)
+        else:
+            masked = _mask_javascript_non_code(script).split("\n")
+            sites = _lexical_requests(script, masked, method, bindings, shape, deadline)
+        for site in sites:
+            owner, key = _wrapper(packet, path, site.line, site.column, runtime, deadline)
+            if not key and "export " not in script:
+                if masked is None:
+                    masked = _mask_javascript_non_code(script).split("\n")
+                if bare := re.match(r"^\s*([\w$]+)\s*:", masked[site.line - 1]):
                     key = bare[1]
-                yield path, i, owner, key, call[1]
+            hit = path, site.line, owner, key, site.receiver
+            yield (*hit, site) if with_evidence else hit
 
 
 def _imported(packet, path, script, api, symbol, runtime, deadline, scan):
-    if not runtime or not runtime.can_parse("typescript"):
-        return
-    try:
-        root = runtime._package.get_parser("typescript").parse(script.encode("utf8")).root_node
-    except (ValueError, RuntimeError, OSError, AttributeError):
-        return
-    if root.has_error:
+    root = _vue_root(packet, path, script, runtime, deadline)
+    if not root:
         return
     for stmt in root.named_children:
         if time.monotonic() >= deadline:
@@ -276,6 +467,7 @@ def collect_clients(packet, method, route, deadline, limit, cite, runtime, data,
                 if pos > line and re.match(r"^(?:[\w<]|export\b)", lines[pos - 1]):
                     end = pos - 1
                     break
+        end = max(end, meta.get("require_end", line))
         row = cite("impact", kind, path, first, end, at=line, identity_unverified=True, **meta)
         if row and (heading := _page_label(packet, path, intent)):
             label = packet.add(path, heading, heading, role="client_page_label")
@@ -302,8 +494,13 @@ def collect_clients(packet, method, route, deadline, limit, cite, runtime, data,
                 row["handler"] = handler
         return row
 
-    for api, line, owner, key, receiver in _requests(packet, files, method, route, deadline, runtime):
-        request = show("client_request", api, line, method=method, **({"member": key} if key else {}))
+    requests = _requests(packet, files, method, route, deadline, runtime, with_evidence=True)
+    for api, line, owner, key, receiver, site in requests:
+        request = show(
+            "client_request", api, line, method=method, path_template=site.path_template,
+            url_line=site.url_line, method_line=site.method_line, require_end=site.evidence_end,
+            **({"member": key} if key else {}),
+        )
         if not request:
             break
         if owner and owner[2]:
