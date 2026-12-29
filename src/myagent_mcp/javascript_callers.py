@@ -10,27 +10,48 @@ from .javascript_flow import CALLABLES
 
 
 _EXTENSIONS = {'.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts'}
-_DECLARATIONS = {'function_declaration', 'method_definition'}
+_FUNCTIONS = {'function_declaration', 'generator_function_declaration'}
+_FIELDS = {'field_definition', 'public_field_definition'}
+_SCOPES = CALLABLES | _FIELDS | {'program', 'statement_block', 'switch_body', 'catch_clause',
+                                 'for_in_statement', 'for_statement', 'class_static_block', 'class'}
+
+
+def _source_tree(source, path, runtime, deadline, trees=None):
+    """Reuse the source packet's parse for the current file when available."""
+    from pathlib import PurePosixPath
+    suffix = PurePosixPath(path).suffix.lower()
+    if suffix not in _EXTENSIONS:
+        return None, 'disabled'
+    raw = source.encode('utf8')
+    if len(raw) > 256000 or raw.count(b'\n') > 6000 or time.monotonic() >= deadline:
+        return None, 'parse_budget'
+    language = 'typescript' if suffix in {'.ts','.tsx','.mts','.cts'} else 'javascript'
+    tree = trees.get(path) if trees is not None else None
+    if tree is not None:
+        # Tree-sitter omits leading whitespace from root.text. Its newlines affect every call position.
+        root = tree.root_node
+        prefix = raw[:root.start_byte]
+        if (prefix.strip() or root.start_point != (prefix.count(b'\n'), len(prefix.rpartition(b'\n')[2]))
+                or root.text != raw[root.start_byte:]):
+            tree = None
+    if tree is None:
+        if not runtime or not runtime.can_parse(language):
+            return None, 'parser_unavailable'
+        try:
+            tree = runtime._package.get_parser('tsx' if suffix == '.tsx' else language).parse(raw)
+        except (AttributeError, ImportError, ValueError, RuntimeError, OSError):
+            return None, 'parser_unavailable'
+        if trees is not None:
+            trees[path] = tree
+    if tree.root_node.has_error:
+        return None, 'syntax_error'
+    return tree.root_node, 'bounded'
 
 
 def _module(packet, path, runtime, deadline):
-    from pathlib import PurePosixPath
-    suffix = PurePosixPath(path).suffix.lower()
-    if suffix not in _EXTENSIONS or not runtime or time.monotonic() >= deadline:
+    if not runtime:
         return None
-    language = 'typescript' if suffix in {'.ts','.tsx','.mts','.cts'} else 'javascript'
-    source = packet.texts[path].encode('utf8')
-    if len(source) > 256000 or source.count(b'\n') > 6000 or not runtime.can_parse(language):
-        return None
-    try:
-        if path not in packet.js_binding_trees:
-            parser = runtime._package.get_parser('tsx' if suffix == '.tsx' else language)
-            packet.js_binding_trees[path] = parser.parse(source)
-        root = packet.js_binding_trees[path].root_node
-    except (AttributeError, ImportError, ValueError, RuntimeError, OSError):
-        return None
-    if not root.has_error:
-        return root
+    return _source_tree(packet.texts[path], path, runtime, deadline, packet.js_binding_trees)[0]
 
 
 def _typed_maps(packet, path, target, root, deadline):
@@ -188,23 +209,183 @@ def source_directory_function(engine, name):
         return found
 
 
-def _binding_scope(node):
-    parent = node.parent
-    while parent and parent.type in {'assignment_pattern', 'object_assignment_pattern', 'pair_pattern',
-                                    'object_pattern', 'array_pattern', 'rest_pattern', 'parenthesized_expression'}:
+def _function_scope(scopes, call=None):
+    for scope in reversed(scopes):
+        if scope.type in CALLABLES or scope.type in ('program', 'class_static_block'):
+            return scope
+        if call is not None and scope.type in _FIELDS:
+            # Instance values run at construction. Static values and computed keys run at class definition.
+            value = scope.child_by_field_name('value')
+            if value and call.start_byte >= value.start_byte and not any(c.type == 'static' for c in scope.children):
+                return scope
+
+
+def _var_scope(scopes):
+    # A var reaches across blocks in the body, but not into parameter defaults.
+    owner = _function_scope(scopes)
+    return owner.child_by_field_name('body') or owner
+
+
+def _binding_scope(ref, scopes):
+    """Classify a matching identifier. Ignore property keys and default-value expressions."""
+    node, parent = ref, ref.parent
+    while parent.type in {'assignment_pattern', 'object_assignment_pattern', 'pair_pattern',
+                          'object_pattern', 'array_pattern', 'rest_pattern', 'parenthesized_expression'}:
+        if parent.type in ('assignment_pattern', 'object_assignment_pattern') and parent.child_by_field_name('left') != node:
+            return None
+        if parent.type == 'pair_pattern' and parent.child_by_field_name('value') != node:
+            return None
         node, parent = parent, parent.parent
-    if not parent:
-        return None
-    if parent.type in {'assignment_expression','augmented_assignment_expression','for_in_statement'}:
+    kind = parent.type
+    if kind in ('assignment_expression', 'augmented_assignment_expression', 'for_in_statement'):
         if parent.child_by_field_name('left') == node:
-            return 'global'
-    if parent.type in {'update_expression','import_specifier','import_clause','namespace_import'}:
-        return 'global'
-    if (parent.type in {'formal_parameters','required_parameter','optional_parameter'}
-            or parent.child_by_field_name('parameter') == node):
-        return 'local'
-    if parent.child_by_field_name('name') == node:
-        return 'outer' if parent.type in {'function_declaration','generator_function_declaration'} else 'local'
+            keyword = parent.child_by_field_name('kind')
+            if keyword:
+                return _var_scope(scopes) if keyword.type == 'var' else scopes[-1]
+            return 'write'
+    elif kind == 'update_expression':
+        return 'write'
+    elif kind in ('import_specifier', 'import_clause', 'namespace_import'):
+        # In "import {uploadFile as remote}" only remote is a local binding.
+        alias = parent.child_by_field_name('alias')
+        if alias and alias != node:
+            return None
+        return scopes[0]
+    elif kind in ('required_parameter', 'optional_parameter'):
+        if parent.child_by_field_name('pattern') == node and parent.parent.parent.type in CALLABLES:
+            return parent.parent.parent
+    elif kind == 'formal_parameters':
+        if parent.parent.type in CALLABLES:
+            return parent.parent
+    elif parent.child_by_field_name('parameter') == node:
+        return scopes[-1]
+    elif parent.child_by_field_name('name') == node:
+        if kind in _FUNCTIONS:
+            return scopes[-2]
+        if kind == 'variable_declarator' and parent.parent.type == 'variable_declaration':
+            return _var_scope(scopes)
+        if kind in ('variable_declarator', 'function_expression', 'generator_function',
+                    'class', 'class_declaration', 'enum_declaration'):
+            return scopes[-1]
+
+
+def _target(ref, scope, candidate, exact=None):
+    decl = ref.parent
+    if decl.type in _FUNCTIONS:
+        fn = statement = decl
+    elif decl.type == 'variable_declarator':
+        fn, statement = decl.child_by_field_name('value'), decl.parent
+        if not fn or fn.type not in CALLABLES:
+            return
+    else:
+        return
+    if statement.parent.type == 'export_statement':
+        statement = statement.parent
+    if exact is not None:
+        return (statement, fn) if fn == exact else None
+    if candidate and candidate.get('kind') == 'method':
+        return
+    if candidate and candidate.get('start_line'):
+        start, end = candidate.get('start_line'), candidate.get('end_line')
+        if not any(n.start_point.row+1 == start and (not end or n.end_point.row+1 == end)
+                   for n in (statement, decl, fn)):
+            return
+        column = candidate.get('start_column')
+        if column is not None and not any(n.start_point.column == column for n in (statement, decl, fn, ref)):
+            return
+    elif scope.type != 'program':
+        return
+    return statement, fn
+
+
+def _scan_references(root, deadline, *, wanted=None):
+    """One bounded walk. Omit wanted to reuse the same scan for several names."""
+    pending, references = [(root, ())], {}
+    uncertain = False
+    for _ in range(20000):
+        if not pending:
+            break
+        if time.monotonic() >= deadline:
+            return None
+        node, scopes = pending.pop()
+        kind = node.type
+        if kind in _SCOPES:
+            scopes += (node,)
+        if kind == 'with_statement':
+            uncertain = True
+        if kind in ('identifier', 'shorthand_property_identifier_pattern', 'type_identifier'):
+            name = node.text
+            if name == b'eval' or b'\\' in name:
+                uncertain = True
+            if wanted is None or name == wanted:
+                references.setdefault(name, []).append((node, scopes))
+            continue
+        pending.extend((child, scopes) for child in reversed(node.named_children))
+    if not pending:
+        return references, uncertain
+
+
+def _direct_calls(scan, wanted, candidate, deadline, *, exact=None):
+    """Resolve after collecting bindings, including declarations after calls."""
+    if scan is None:
+        return None, 'time_or_node_budget'
+    references, uncertain = scan
+    bindings, targets, calls, writes = {}, [], [], []
+    for node, scopes in references.get(wanted, ()):
+        if time.monotonic() >= deadline:
+            return None, 'time_or_node_budget'
+        parent = node.parent
+        if parent.type == 'call_expression' and parent.child_by_field_name('function') == node:
+            args = parent.child_by_field_name('arguments')
+            if args and args.type == 'arguments':
+                calls.append((parent, scopes))
+            continue
+        scope = _binding_scope(node, scopes)
+        if scope == 'write':
+            writes.append(scopes)
+        elif scope is not None:
+            bindings[scope] = node if scope not in bindings else None
+            target = _target(node, scope, candidate, exact)
+            if target:
+                targets.append((scope, node, *target))
+    if len(targets) != 1:
+        return None, 'ambiguous_target' if targets else 'target_not_found'
+    scope, ref, statement, fn = targets[0]
+
+    def resolves_here(scopes):
+        return next((s for s in reversed(scopes) if s in bindings), None) == scope
+
+    uncertain |= bindings[scope] != ref or any(resolves_here(chain) for chain in writes)
+    resolved = []
+    for call, chain in calls:
+        if time.monotonic() >= deadline:
+            return None, 'time_or_node_budget'
+        if resolves_here(chain):
+            owner = _function_scope(chain, call)
+            resolved.append((call, owner if owner.type != 'program' else None))
+    return (statement, fn, resolved), 'candidate' if uncertain else 'lexical'
+
+
+def _caller_label(owner):
+    if owner is None or owner.type not in CALLABLES:
+        return None
+    parent = owner.parent
+    if parent.type == 'variable_declarator':
+        name = parent.child_by_field_name('name')
+    elif parent.type in _FIELDS and parent.child_by_field_name('value') == owner:
+        # JavaScript names the field "property", TypeScript uses "name".
+        name = parent.child_by_field_name('property') or parent.child_by_field_name('name')
+    elif parent.type == 'pair' and parent.child_by_field_name('value') == owner:
+        name = parent.child_by_field_name('key')
+    else:
+        name = owner.child_by_field_name('name')
+    if name and name.type in ('identifier', 'property_identifier'):
+        return name
+
+
+def _class_boundary(owner):
+    if owner is not None and owner.type not in CALLABLES:
+        return 'instance_field' if owner.type in _FIELDS else 'class_static_block'
 
 
 def _imported_sites(packet, path, wanted, runtime, deadline):
@@ -253,86 +434,40 @@ def grouped_inbound(packet, rows, name, parameter, runtime, deadline, groups):
 
 
 def local_inbound(packet, path, name, parameter, runtime, deadline, candidate=None, *, same_file=False):
-    """Direct uses of a module function. Exclude scopes containing conflicting bindings."""
+    """Use only statically resolved sites for argument evidence."""
     from .javascript_parameters import parameters, _items
     root = _module(packet, path, runtime, deadline)
     if root is None:
         return None
     wanted = name.encode('utf8')
-    targets = []
-    for stmt in root.named_children:
-        decl = stmt.child_by_field_name('declaration') if stmt.type=='export_statement' else stmt
-        if decl and decl.type=='function_declaration' and decl.child_by_field_name('name').text==wanted:
-            targets.append((stmt,decl))
-        # A function directly inside another function body is visible throughout
-        # that body, including uses before its declaration, but not outside it.
-        if candidate and decl and decl.type=='function_declaration':
-            body = decl.child_by_field_name('body')
-            for child in body.named_children:
-                if child.type=='function_declaration' and child.child_by_field_name('name').text==wanted:
-                    targets.append((child,child))
-    if len(targets) != 1:
+    scan = _scan_references(root, deadline, wanted=wanted)
+    direct, resolution = _direct_calls(scan, wanted, candidate, deadline)
+    if resolution != 'lexical':
         return None
-    statement, fn = targets[0]
+    statement, fn, calls = direct
     first = statement.start_point.row+1
-    if candidate and (candidate['start_line'],candidate['end_line']) != (first,fn.end_point.row+1):
-        return None
-    enclosing = ()
-    if statement.parent.type=='statement_block':
-        root = statement.parent
-        enclosing = (root.parent,)
     if parameter and parameter!='*':
-        formal = parameters(fn).get(parameter)
-        if not formal:
-            return None
-        slot = formal[1]['position']
-    pending, calls, hidden = [(root, enclosing)], [], set()
-    for _ in range(20000):
-        if not pending:
-            break
-        node, owners = pending.pop()
-        if time.monotonic() >= deadline or node.type == 'with_statement':
-            return None
-        if node.type in CALLABLES:
-            owners += (node,)
-        if node.type in {'identifier','shorthand_property_identifier_pattern','type_identifier'}:
-            if b'\\' in node.text or node.text == b'eval':
+        single = fn.child_by_field_name('parameter')
+        if single and single.type == 'identifier' and single.text == parameter.encode('utf8'):
+            slot = 1
+        else:
+            formal = parameters(fn).get(parameter)
+            if not formal:
                 return None
-            if node.text == wanted and node != fn.child_by_field_name('name'):
-                scope = _binding_scope(node)
-                if scope:
-                    chain = owners[:-1] if scope == 'outer' else owners
-                    if scope == 'global' or not chain:
-                        return None
-                    hidden.add(chain[-1].start_byte)
-        if node.type == 'call_expression':
-            callee = node.child_by_field_name('function')
-            args = node.child_by_field_name('arguments')
-            if callee and callee.type == 'identifier' and callee.text == wanted and args and args.type == 'arguments':
-                calls.append((node,owners))
-        pending.extend((c,owners) for c in reversed(node.named_children))
-    if pending:
-        return None
+            slot = formal[1]['position']
+    exported = statement.type == 'export_statement' and fn.type in _FUNCTIONS and not same_file
 
     def candidates():
-        for call, owners in calls:
-            if not any(o.start_byte in hidden for o in owners):
-                yield path,call,owners,None
-        if statement != fn and not same_file:
-            yield from _imported_sites(packet,path,wanted,runtime,deadline)
+        for call, owner in calls:
+            yield path, call, owner, None
+        if exported:
+            for file, call, owners, imported in _imported_sites(packet, path, wanted, runtime, deadline):
+                yield file, call, owners[-1] if owners else None, imported
 
     def sites():
-        for file,call,owners,imported in candidates():
-            owner, nested = None, False
-            for parent in reversed(owners):
-                label = parent.child_by_field_name('name')
-                if not label and parent.parent.type == 'variable_declarator':
-                    label = parent.parent.child_by_field_name('name')
-                if label and label.type in ('identifier','property_identifier'):
-                    owner = label
-                    break
-                nested = True
-            detail = '（位于内嵌函数中）' if nested and owner else ''
+        for file, call, parent, imported in candidates():
+            owner = _caller_label(parent)
+            detail = ''
             if parameter=='*':
                 from .parameter_flow import explicit_arguments
                 text = call.text.decode('utf8')
@@ -357,103 +492,111 @@ def local_inbound(packet, path, name, parameter, runtime, deadline, candidate=No
                         detail += f'的表达式为 `{expr}`'
             spelling = call.child_by_field_name('function').text.decode('utf8')
             label = owner.text.decode('utf8') if owner else None
-            header = owner or (owners[-1] if owners else None)
+            if boundary := _class_boundary(parent):
+                label = f'<{boundary}>'
+            header = owner or parent
             yield (file,call.start_point.row+1,call.end_point.row+1,label,
                    header.start_point.row+1 if header else 0,spelling,detail,imported)
-    if calls or (statement!=fn and parameter=='*'):
+    if calls or (exported and parameter=='*'):
         return first, fn.child_by_field_name('body').start_point.row+1, sites()
 
 
-def javascript_same_file_callers(source: str, path: str, target: dict, *, runtime, deadline: float):
-    """Return bounded direct callers of a JS/TS target in the same file."""
-    from pathlib import PurePosixPath
+def _chain_caller(owner):
+    """Only a declaration or a variable binding can be followed by its bare name."""
+    if owner is None:
+        return '<module>', 'module_scope'
+    if boundary := _class_boundary(owner):
+        return f'<{boundary}>', boundary
+    label = _caller_label(owner)
+    if not label:
+        return '<anonymous>', 'anonymous_callback'
+    name = label.text.decode('utf8')
+    if owner.type in _FUNCTIONS or owner.parent.type == 'variable_declarator':
+        return name, None
+    if owner.type == 'method_definition' or owner.parent.type == 'pair' or owner.parent.type in _FIELDS:
+        return name, 'member'
+    return name, 'unbound_function'
 
-    if PurePosixPath(path).suffix.lower() not in _EXTENSIONS:
-        return {'callers': [], 'status': 'disabled'}
-    encoded = source.encode('utf-8')
-    if (len(encoded) > 256_000 or source.count('\n') > 6_000
-            or time.monotonic() >= deadline):
-        return {'callers': [], 'status': 'parse_budget'}
-    suffix = PurePosixPath(path).suffix.lower()
-    language = 'typescript' if suffix in {'.ts', '.tsx', '.mts', '.cts'} else 'javascript'
-    if runtime is None or not runtime.can_parse(language):
-        return {'callers': [], 'status': 'parser_unavailable'}
-    try:
-        parser = runtime._package.get_parser('tsx' if suffix == '.tsx' else language)
-        root = parser.parse(encoded).root_node
-    except Exception:
-        return {'callers': [], 'status': 'parser_unavailable'}
-    if root.has_error:
-        return {'callers': [], 'status': 'syntax_error'}
 
-    def text(node):
-        return encoded[node.start_byte:node.end_byte].decode('utf-8') if node is not None else ''
+def _caller_chains(scan, path, name, direct, resolution, deadline, max_depth, max_paths):
+    """Share direct lookups across paths, but detect cycles only on the active path."""
+    target = direct[1]
+    cache = {target: (direct, resolution)}
+    paths = []
+    result = {'file_path': path, 'paths': paths, 'max_depth': max_depth, 'truncated': False,
+              'navigation_only': True, 'identity_unverified': True}
 
-    def callable_name(node):
-        if node.type in _DECLARATIONS:
-            return text(node.child_by_field_name('name'))
-        if node.type == 'variable_declarator':
-            return text(node.child_by_field_name('name'))
-        return ''
+    def visit(fn, ancestors, names, sites, stop=None):
+        if len(paths) >= max_paths or time.monotonic() >= deadline:
+            result['truncated'] = True
+            return False
+        if not stop:
+            if fn not in cache:
+                cache[fn] = _direct_calls(scan, names[0].encode('utf8'), None, deadline, exact=fn)
+            local, binding = cache[fn]
+            if not local:
+                stop = binding
+            elif not local[2]:
+                stop = 'no_local_caller'
+            elif len(sites) >= max_depth:
+                stop = 'depth_limit'
+        if stop:
+            result['truncated'] |= stop in ('depth_limit', 'time_or_node_budget')
+            paths.append({'functions': names, 'sites': sites, 'stop_reason': stop,
+                          'resolution': 'candidate' if stop == 'candidate' else 'lexical'})
+            return stop != 'time_or_node_budget'
 
-    def callable_body(node):
-        if node.type in _DECLARATIONS:
-            return node.child_by_field_name('body')
-        value = node.child_by_field_name('value')
-        return value.child_by_field_name('body') if value is not None else None
+        ancestors = (*ancestors, fn)
+        for call, owner in local[2]:
+            caller, reason = _chain_caller(owner)
+            site = {'line': call.start_point.row+1, 'column': call.start_point.column}
+            if binding == 'candidate':
+                reason = 'candidate'
+            elif owner in ancestors:
+                reason = 'cycle'
+            if not visit(owner, ancestors, [caller, *names], [site, *sites], reason):
+                return False
+        return True
 
-    def is_callable(node):
-        if node.type in _DECLARATIONS:
-            return callable_name(node) and callable_body(node) is not None
-        if node.type == 'variable_declarator':
-            value = node.child_by_field_name('value')
-            return (value is not None and value.type in CALLABLES
-                    and callable_name(node) and callable_body(node) is not None)
-        return False
+    visit(target, (), [name], [])
+    return result
 
-    target_name = target.get('name') if target else None
-    target_start = int(target.get('start_line', -1)) if target else -1
-    target_end = int(target.get('end_line', -1)) if target else -1
-    declarations, pending, visited = [], [root], 0
-    while pending:
-        visited += 1
-        if visited > 20_000 or time.monotonic() >= deadline:
-            return {'callers': [], 'status': 'time_or_node_budget'}
-        node = pending.pop()
-        if is_callable(node):
-            declarations.append(node)
-        pending.extend(reversed(node.named_children))
 
-    callers, wanted = [], target_name
-    for declaration in declarations:
+def javascript_same_file_callers(source: str, path: str, target: dict, *, runtime, deadline: float, trees=None,
+                                 max_depth=1, max_paths=6):
+    """Immediate callers and optional outermost-first paths. Columns are zero-based UTF-8 byte offsets."""
+    root, status = _source_tree(source, path, runtime, deadline, trees)
+    if not root or not target or not target.get('name'):
+        return {'callers': [], 'status': status if not root else 'target_not_found'}
+    wanted = target['name'].encode('utf8')
+    trace = max_depth > 1 and max_paths > 0
+    scan = _scan_references(root, deadline, wanted=None if trace else wanted)
+    direct, resolution = _direct_calls(scan, wanted, target, deadline)
+    if not direct:
+        return {'callers': [], 'status': resolution}
+    _, fn, calls = direct
+    callers = {}
+    for call, owner in calls:
         if time.monotonic() >= deadline:
-            return {'callers': callers, 'status': 'time_or_node_budget'}
-        name = callable_name(declaration)
-        body = callable_body(declaration)
-        if not name or body is None:
+            return {'callers': list(callers.values()), 'status': 'time_or_node_budget'}
+        if owner is None or owner == fn or owner in callers:
             continue
-        # Match the selected declaration by its indexed source span. A helper
-        # and a public caller can share a spelling, so do not skip by name.
-        if (declaration.start_point.row + 1 == target_start
-                and declaration.end_point.row + 1 == target_end):
+        label = _caller_label(owner)
+        if not label:
             continue
-        stack, found, local_visited = [body], False, 0
-        while stack:
-            local_visited += 1
-            if local_visited > 10_000 or time.monotonic() >= deadline:
-                return {'callers': callers, 'status': 'time_or_node_budget'}
-            node = stack.pop()
-            if node.type == 'call_expression':
-                function = node.child_by_field_name('function')
-                if function is not None and function.type == 'identifier' and text(function) == wanted:
-                    found = True
-                    break
-            stack.extend(reversed(node.named_children))
-        if found:
-            callers.append({'name': name, 'line': declaration.start_point.row + 1,
-                            'end_line': declaration.end_point.row + 1, 'file_path': path,
-                            'navigation_only': True, 'identity_unverified': True,
-                            'call_spelling': wanted})
-            if len(callers) >= 6:
-                break
-    return {'callers': callers, 'status': 'bounded'}
+        parent = owner.parent
+        declaration = parent if parent.type == 'variable_declarator' or parent.type in _FIELDS else owner
+        callers[owner] = {
+            'name': label.text.decode('utf8'), 'file_path': path,
+            'line': declaration.start_point.row+1, 'end_line': declaration.end_point.row+1,
+            'call_line': call.start_point.row+1, 'call_column': call.start_point.column,
+            'call_spelling': target['name'], 'basis': 'identifier_scope', 'resolution': resolution,
+            'navigation_only': True, 'identity_unverified': True,
+        }
+        if len(callers) >= 6:
+            break
+    result = {'callers': list(callers.values()), 'status': 'bounded'}
+    if trace and calls:
+        result['chains'] = _caller_chains(scan, path, target['name'], direct, resolution, deadline,
+                                           min(max_depth, 8), min(max_paths, 8))
+    return result

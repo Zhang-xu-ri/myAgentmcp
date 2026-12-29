@@ -1213,6 +1213,7 @@ def _context_tests(engine, packet, path, digest, target, declarations, *, deadli
     go_callers = []
     python_callers = []
     javascript_callers = []
+    javascript_chains = None
     if target and path.endswith('.go') and not target.get('receiver_type'):
         from .go_calls import go_same_file_callers
         caller_result = go_same_file_callers(packet, path, target, deadline=test_deadline)
@@ -1223,13 +1224,14 @@ def _context_tests(engine, packet, path, digest, target, declarations, *, deadli
         caller_result = python_same_file_callers(packet.texts[path], path, target, deadline=test_deadline)
         python_callers = caller_result.get('callers', [])
         names = list(dict.fromkeys([*names, *(row['name'] for row in python_callers)]))[:6]
-    elif target and path.lower().endswith(('.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts')) \
+    elif max_related and target and path.lower().endswith(('.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts')) \
             and target.get('kind') in {'function', 'method'}:
         from .javascript_callers import javascript_same_file_callers
         caller_result = javascript_same_file_callers(
             packet.texts[path], path, target, runtime=engine.index.tree_sitter,
-            deadline=test_deadline)
+            deadline=test_deadline, trees=packet.js_binding_trees, max_depth=4, max_paths=max_related)
         javascript_callers = caller_result.get('callers', [])
+        javascript_chains = caller_result.get('chains')
         names = list(dict.fromkeys([*names, *(row['name'] for row in javascript_callers)]))[:6]
     from .javascript_tests import EXTENSIONS
     js_site = completion_site if Path(path).suffix in EXTENSIONS else None
@@ -1251,6 +1253,8 @@ def _context_tests(engine, packet, path, digest, target, declarations, *, deadli
     if javascript_callers:
         result['javascript_same_file_callers'] = javascript_callers
         result['javascript_same_file_callers_scope'] = 'Lexical same-file call spellings; imports, aliases, member bindings, dynamic dispatch and test execution are unverified.'
+    if javascript_chains:
+        result['javascript_same_file_chains'] = javascript_chains
     return result
 
 
