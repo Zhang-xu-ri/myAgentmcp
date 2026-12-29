@@ -1,9 +1,9 @@
-"""Match Vue boolean arguments to the local guards of one exported HTTP wrapper."""
+"""Match static Vue arguments to local request and event guards."""
 
 import time
 from dataclasses import dataclass
 
-from .client_parameters import _local_values, _properties, _span, evidence_sources
+from .client_parameters import _local_values, _properties, _span, _uncaptured, evidence_sources
 from .javascript_parameters import _items, _walk, parameters
 
 
@@ -25,6 +25,18 @@ def _test_node(function, condition):
         return node
 
 
+def _inactive_arms(tests):
+    """The opposite arm of a required guard cannot reach this call."""
+    for test, expected in tests:
+        while test.parent.type == "parenthesized_expression":
+            test = test.parent
+        branch = test.parent
+        if branch.type in ("if_statement", "ternary_expression") and branch.child_by_field_name("condition") == test:
+            arm = branch.child_by_field_name("alternative" if expected else "consequence")
+            if arm:
+                yield arm.start_byte, arm.end_byte
+
+
 def _stable_formals(function, tests, deadline):
     """Reject rebinding, object writes and potential escapes before the tests."""
     single = function.child_by_field_name("parameter")
@@ -32,16 +44,27 @@ def _stable_formals(function, tests, deadline):
         slots = {single.text.decode(): (0, single)}
     else:
         formal = parameters(function)
-        if any(meta["default_expression"] not in (None, "true", "false", "null") for _, meta in formal.values()):
-            return {}
+        for node, meta in formal.values():
+            if meta["default_expression"] is None:
+                continue
+            default = node.parent.child_by_field_name("value") or node.parent.child_by_field_name("right")
+            if not default or default.type not in ("true", "false", "null", "string"):
+                return {}
         slots = {name: (meta["position"] - 1, node) for name, (node, meta) in formal.items()}
     controls = {test for test, _ in tests}
     end = max(test.end_byte for test in controls)
-    for index, ref in enumerate(_walk(function.child_by_field_name("body"))):
+    inactive = tuple(_inactive_arms(tests))
+    body = function.child_by_field_name("body")
+    check_captures = False
+    for index, ref in enumerate(_walk(body)):
         if index >= 4096 or ref.named_child_count > 256 or time.monotonic() >= deadline:
             return {}
         if not slots or ref.start_byte >= end:
             break
+        if any(start <= ref.start_byte < stop for start, stop in inactive):
+            continue
+        if ref.type in ("call_expression", "new_expression"):
+            check_captures = True
         if ref.type not in ("identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern"):
             continue
         name = ref.text.decode()
@@ -64,14 +87,14 @@ def _stable_formals(function, tests, deadline):
             value, parent = parent, parent.parent
         if value not in controls:
             slots.pop(name)
-    return slots
+    return _uncaptured(body, slots, deadline) if slots and check_captures else slots
 
 
-def branch_plan(function, site, deadline):
-    """Bind positions once per HTTP request, independently of the number of callers."""
-    if not function or site.condition_status != "guarded" or not site.conditions:
+def branch_plan(function, conditions, deadline):
+    """Bind the positions of a complete set of guards once per call site."""
+    if not function or not conditions:
         return
-    tests = [(_test_node(function, c), c["expected"]) for c in site.conditions]
+    tests = [(_test_node(function, c), c["expected"]) for c in conditions]
     if any(node is None for node, _ in tests):
         return
     slots = _stable_formals(function, tests, deadline)
@@ -79,40 +102,42 @@ def branch_plan(function, site, deadline):
         return tests, slots
 
 
-def _boolean(node, resolve, depth=0, *, truth_only=False):
-    """Three-valued evaluation of a small, side-effect-free subset of JS."""
+def _value(node, resolve, depth=0, *, truth_only=False):
+    """Read booleans and plain strings. None means no provable value."""
     if node is None or depth >= 12:
         return None
     kind = node.type
     if kind in ("true", "false"):
         return kind == "true"
+    if kind == "string" and node.end_byte - node.start_byte <= 162 and b"\\" not in node.text:
+        return node.text[1:-1].decode()
     if kind in ("identifier", "member_expression", "shorthand_property_identifier"):
         return resolve(node)
     if kind == "parenthesized_expression" and node.named_child_count <= 8:
         children = _items(node)
-        return _boolean(children[0], resolve, depth + 1, truth_only=truth_only) if len(children) == 1 else None
+        return _value(children[0], resolve, depth + 1, truth_only=truth_only) if len(children) == 1 else None
     operator = node.child_by_field_name("operator")
     if kind == "unary_expression" and operator and operator.text == b"!":
-        value = _boolean(node.child_by_field_name("argument"), resolve, depth + 1, truth_only=True)
+        value = _value(node.child_by_field_name("argument"), resolve, depth + 1, truth_only=True)
         return None if value is None else not value
     if kind != "binary_expression" or not operator or operator.text not in (b"&&", b"||", b"===", b"!=="):
         return None
     logical = operator.text in (b"&&", b"||")
     truth_only = logical and truth_only
-    left = _boolean(node.child_by_field_name("left"), resolve, depth + 1, truth_only=truth_only)
+    left = _value(node.child_by_field_name("left"), resolve, depth + 1, truth_only=truth_only)
     # JS short-circuit operators return an operand. In a strict comparison
     # 'unknown && false' can be falsy without being the Boolean false.
     stop = operator.text == b"||"
-    if logical and left is stop:
+    if logical and left is not None and bool(left) == stop:
         return left
-    right = _boolean(node.child_by_field_name("right"), resolve, depth + 1, truth_only=truth_only)
+    right = _value(node.child_by_field_name("right"), resolve, depth + 1, truth_only=truth_only)
     if logical:
         return right if left is not None or (truth_only and right is stop) else None
     if left is not None and right is not None:
         return (left == right) == (operator.text == b"===")
 
 
-def match_arguments(plan, call, deadline):
+def match_arguments(plan, call, deadline, *, event=None):
     """Read only arguments that guard this route. Never execute JS or assume a missing field is false."""
     if not plan or not call or time.monotonic() >= deadline:
         return BranchMatch("unknown", {})
@@ -136,7 +161,7 @@ def match_arguments(plan, call, deadline):
         return init
 
     def literal(ref):
-        return _boolean(local(ref), lambda _: None)
+        return _value(local(ref), lambda _: None)
 
     def resolve(ref):
         field = None
@@ -150,11 +175,19 @@ def match_arguments(plan, call, deadline):
         if name not in slots:
             return None
         index, formal = slots[name]
-        if index >= len(args) or any(arg.type == "spread_element" for arg in args[:index + 1]):
+        if any(arg.type == "spread_element" for arg in args[:index + 1]):
             return None
-        arg = args[index]
-        formal_spans.add(_span(formal))
-        spans.add(_span(arg))
+        if index < len(args):
+            arg = args[index]
+            formal_spans.add(_span(formal))
+            spans.add(_span(arg))
+        else:
+            # Only a missing slot activates a proven literal default.
+            arg = formal.parent.child_by_field_name("value") or formal.parent.child_by_field_name("right")
+            if not arg or arg.type not in ("true", "false", "string"):
+                return None
+            formal_spans.add(_span(formal.parent))
+            spans.add(_span(arguments))
         if field:
             obj = local(arg) or arg
             if obj.type != "object":
@@ -164,17 +197,28 @@ def match_arguments(plan, call, deadline):
                 return None
             arg = fields[field]
             name += "." + field
-        value = _boolean(arg, literal)
+        value = _value(arg, literal)
+        if (value is None and event and arg.start_byte >= call.start_byte
+                and arg.type in ("identifier", "shorthand_property_identifier")):
+            # One direct hop: send(false) -> send(flag) -> api.confirm({ordinary: flag}).
+            handler, invocation = event
+            slot = _stable_formals(handler, [(arg, True)], deadline).get(arg.text.decode())
+            event_args = _items(invocation.child_by_field_name("arguments"))
+            if slot and slot[0] < len(event_args) and not any(
+                a.type == "spread_element" for a in event_args[:slot[0] + 1]
+            ):
+                spans.add(_span(slot[1]))
+                value = _value(event_args[slot[0]], lambda _: None)
         if value is not None:
             values[name] = value
         return value
 
     status = "matched"
     for node, expected in tests:
-        result = _boolean(node, resolve, truth_only=isinstance(expected, bool))
+        result = _value(node, resolve, truth_only=isinstance(expected, bool))
         if result is None:
             status = "unknown"
-        elif result != expected:
+        elif bool(result) != expected:
             status = "excluded"
             break
     if time.monotonic() >= deadline or not values:
@@ -188,7 +232,7 @@ class UsageEvidence:
     request: dict
     path: str
     usage: dict
-    button: dict | None
+    matched_buttons: list[dict]
     match: BranchMatch
 
     def attach(self, packet, deadline):
@@ -205,5 +249,5 @@ class UsageEvidence:
         self.usage.update(branch_match=self.match.status, argument_values=self.match.values)
         if formal or actual:
             self.usage["argument_source_ids"] = formal + actual
-        if self.button:
-            self.button["branch_match"] = self.match.status
+        for button in self.matched_buttons:
+            button["branch_match"] = self.match.status

@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
-from myagent.code_index import _vue_fallback_event_observations
 from myagent.javascript_aliases import _mask_javascript_non_code
 from myagent.path_classification import is_test_path
 from myagent.relationship_inference import (
@@ -17,10 +16,13 @@ from myagent.relationship_inference import (
     javascript_http_client_prefixes,
     javascript_import_targets,
 )
+from myagent.vue_templates import vue_source
 
 from .client_arguments import BranchMatch, UsageEvidence, branch_plan, match_arguments
 from .client_conditions import attach_conditions, request_conditions
-from .client_parameters import attach_parameters, evidence_plan, request_parameters
+from .client_parameters import (
+    _config_index, _local_values, _properties, attach_parameters, evidence_plan, evidence_sources, request_parameters,
+)
 from .javascript_callers import _module
 from .javascript_flow import CALLABLES
 from .javascript_parameters import _items, _walk
@@ -65,6 +67,9 @@ def _url_parts(expression, prefix=""):
             path = urlsplit(path).path
         except ValueError:
             return "", ""
+    elif prefix is None:
+        # A dynamic base can change relative paths, not absolute URLs.
+        return "", ""
     elif prefix and path:
         path = prefix.rstrip("/") + "/" + path.lstrip("/")
     return path, query
@@ -163,6 +168,7 @@ class _RequestSite:
     conditions: tuple = ()
     condition_spans: tuple = ()
     condition_status: str = "unresolved"
+    call: object | None = None
 
 
 def _vue_root(packet, path, script, runtime, deadline):
@@ -224,21 +230,106 @@ def _client_bindings(path, script, root, deadline):
 
 def _config_fields(config, method):
     """Only accept an explicit top-level URL and verb with no ambiguous overrides."""
-    fields = {}
-    for prop in _items(config):
-        key = prop.child_by_field_name("key")
-        if not key or key.type not in ("property_identifier", "string"):
-            if prop.type == "shorthand_property_identifier" and prop.text not in (b"method", b"url", b"baseURL"):
-                continue
-            return
-        name = key.text.decode().strip("'\"")
-        if name in ("method", "url", "baseURL"):
-            if name in fields or prop.type != "pair":
-                return
-            fields[name] = prop.child_by_field_name("value")
+    fields = _properties(config, {"method", "url", "baseURL"}, config=True)
+    if not fields or any(v.type == "shorthand_property_identifier" for v in fields.values()):
+        return
     verb, url = fields.get("method"), fields.get("url")
     if verb and url and _http_method_literal(verb.text.decode()) == method:
         return url, verb, fields.get("baseURL")
+
+
+def _config_use(ref, bindings, visible, deadline):
+    """Only a known HTTP client's configuration slot permits reuse."""
+    args = ref.parent
+    if args.type != "arguments" or args.parent.type != "call_expression":
+        return False
+    call = args.parent
+    fn = call.child_by_field_name("function")
+    if not fn or fn.type != "member_expression":
+        return False
+    obj, prop = fn.child_by_field_name("object"), fn.child_by_field_name("property")
+    if not obj or obj.type != "identifier" or not prop or prop.text.decode() not in HTTP_METHODS:
+        return False
+    name = obj.text.decode()
+    if bindings.get(name, "" if _client_name(name) else None) is None:
+        return False
+    index = _config_index(prop.text.decode(), positional=True)
+    items = _items(args)
+    return (len(items) > index and items[index] == ref and not any(a.type == "spread_element" for a in items[:index])
+            and _client_visible(call, obj.text, visible, deadline))
+
+
+def _config_object(root, call, arg, bindings, visible, deadline):
+    """Follow a local binding or a private const used only as HTTP configuration."""
+    if arg.type != "identifier":
+        return arg
+    local = _local_values(call, deadline, script_setup=True).get(arg.text.decode())
+    if local:
+        return local
+    value = None
+    for i, ref in enumerate(_walk(root)):
+        if i >= 4096 or ref.named_child_count > 256 or time.monotonic() >= deadline:
+            return
+        if ref.type not in ("identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern"):
+            continue
+        if ref == arg or ref.text != arg.text:
+            continue
+        if value and _config_use(ref, bindings, visible, deadline):
+            continue
+        decl = ref.parent
+        if (value or decl.type != "variable_declarator" or decl.child_by_field_name("name") != ref
+                or decl.parent.child(0).type != "const" or decl.end_byte > call.start_byte):
+            return
+        scope = decl.parent.parent
+        if scope != root and (scope.type != "statement_block" or call.end_byte > scope.end_byte):
+            return
+        value = decl.child_by_field_name("value")
+    return value
+
+
+def _client_visible(call, name, visible, deadline):
+    """Check each enclosing scope, not parameters of unrelated sibling functions."""
+    blocks = {"statement_block", "catch_clause", "for_in_statement", "for_statement", "switch_body"}
+    scope = call.parent
+    while scope and scope.type != "program":
+        if scope.type in CALLABLES or scope.type in blocks:
+            key = scope.id, name
+            if key not in visible:
+                skipped = set()
+                pending = list(scope.named_children)
+                for _ in range(20000):
+                    if not pending:
+                        break
+                    if time.monotonic() >= deadline:
+                        return False
+                    node = pending.pop()
+                    if node.type in CALLABLES:
+                        # Only a nested declaration's name can bind here.
+                        skipped.update(c for c in node.named_children if c != node.child_by_field_name("name"))
+                        continue
+                    if node.type in blocks:
+                        skipped.add(node)
+                        if scope.type not in CALLABLES:
+                            continue
+                    # Only var crosses a nested block boundary into this function.
+                    if node.type == "variable_declarator" and node.parent.type == "variable_declaration":
+                        binding = node.child_by_field_name("name")
+                    elif (node.type == "for_in_statement" and (kind := node.child_by_field_name("kind"))
+                          and kind.type == "var"):
+                        binding = node.child_by_field_name("left")
+                    else:
+                        binding = None
+                    if binding and not _unshadowed(binding, {name: True}, deadline):
+                        visible[key] = False
+                        return False
+                    pending.extend(node.named_children)
+                else:
+                    return False
+                visible[key] = bool(_unshadowed(scope, {name: True}, deadline, declarations=skipped))
+            if not visible[key]:
+                return False
+        scope = scope.parent
+    return True
 
 
 def _syntax_requests(root, method, bindings, shape, deadline, *, parameter_route=None):
@@ -265,50 +356,57 @@ def _syntax_requests(root, method, bindings, shape, deadline, *, parameter_route
             prefix = bindings.get(receiver, prefix)
         if prefix is None:
             continue
-        first = next((a for a in args.named_children if a.type != "comment"), None)
-        if not first:
+        arguments = _items(args)
+        if not arguments:
             continue
-        base = None
+        first = arguments[0]
+        base = config = None
         if prop and prop.text == verb_name:
             url, verb = first, prop
+            index = _config_index(method, positional=True)
+            if any(arg.type == "spread_element" for arg in arguments[1:index + 1]):
+                # Keep direct URL evidence, but an unknown position cannot prove an instance prefix.
+                prefix = None if prefix else ""
+            elif len(arguments) > index and arguments[index].text not in (b"null", b"undefined"):
+                config = _config_object(root, call, arguments[index], bindings, visible, deadline)
+                if config and config.type == "object":
+                    fields = _properties(config, {"baseURL"}, config=True)
+                    if fields is None:
+                        prefix = None
+                    else:
+                        base = fields.get("baseURL")
+                else:
+                    prefix = None
         elif first.type == "object" and (not prop or prop.text == b"request"):
             fields = _config_fields(first, method)
             if not fields:
                 continue
             url, verb, base = fields
-            if base:
-                if base.type not in ("string", "template_string"):
-                    continue
-                prefix = _url(base.text.decode())
         else:
             continue
         if url.end_byte - url.start_byte > 1024:
             continue
+        if base:
+            literal = base.type in ("string", "template_string") and b"${" not in base.text
+            prefix = _url(base.text.decode()) if literal else None
         template, query = _url_parts(url.text.decode(), prefix)
         matched = shape.fullmatch(template)
         if not matched:
             continue
-        # A same-name parameter in a sibling function must not hide this import.
         line, column = call.start_point.row + 1, call.start_point.column
-        if obj.type == "identifier":
-            scope = _request_function(root, line, column, deadline)
-            if scope:
-                key = (scope.id, receiver)
-                if key not in visible:
-                    visible[key] = bool(_unshadowed(scope, {obj.text: True}, deadline))
-                if not visible[key]:
-                    continue
+        if obj.type == "identifier" and not _client_visible(call, obj.text, visible, deadline):
+            continue
         parameters, spans = None, ()
         conditions, condition_spans, status = (), (), "unresolved"
         if parameter_route is not None:
             parameters, spans = request_parameters(
-                call, method, url, parameter_route, matched.groups(), query, deadline,
+                call, method, url, parameter_route, matched.groups(), query, deadline, config=config,
             )
             conditions, condition_spans, status = request_conditions(call, deadline)
         yield _RequestSite(
             receiver, line, column, template, url.start_point.row + 1, verb.start_point.row + 1,
             max(url.end_point.row, verb.end_point.row, base.end_point.row if base else 0) + 1,
-            parameters, spans, conditions, condition_spans, status,
+            parameters, spans, conditions, condition_spans, status, call,
         )
 
 
@@ -444,41 +542,113 @@ def _consumers(packet, files, api, owner, key, receiver, runtime, deadline, scan
                 yield path, line, None, None
 
 
-def _branch_consumers(packet, consumers, api, plan, request, deadline):
-    """Prefer known matches within a bounded window, without dropping unknown calls."""
-    deferred = []
-    for path, line, binding, call in consumers:
+def _exclude_usage(packet, api, request, site, path, match, deadline):
+    """Only discard a caller when the guard and both argument sites can be cited together."""
+    spans = sorted(site.condition_spans + match.formal_spans + site.parameter_spans)
+    plan = evidence_plan(packet, api, spans, deadline)
+    if plan is None or evidence_plan(packet, path, match.spans, deadline, reserved=plan[2]) is None:
+        return False
+    if "condition_status" not in request:
+        attach_conditions(packet, api, request, site, deadline)
+    if request["condition_status"] != "guarded":
+        return False
+    sid = request["source_id"]
+    formal = evidence_sources(packet, api, sid, match.formal_spans, "client_formal", deadline)
+    actual = evidence_sources(packet, path, sid, match.spans, "client_argument", deadline)
+    if formal is None or actual is None:
+        return False
+    ids = request.get("argument_source_ids", [])
+    request["argument_source_ids"] = list(dict.fromkeys(ids + formal + actual))
+    request["excluded_usage_count"] = request.get("excluded_usage_count", 0) + 1
+    return True
+
+
+def _branch_consumers(packet, consumers, api, plan, deadline):
+    """Stream matches first. Never spend source space on exclusions ahead of a later match."""
+    candidates, exclusions = [], []
+    for row in consumers:
+        path, _, _, call = row
         match = match_arguments(plan, call, deadline)
+        if match.status == "excluded":
+            exclusions.append((*row, match))
+            continue
         if match.values and (evidence_plan(packet, path, match.spans, deadline) is None
                              or evidence_plan(packet, api, match.formal_spans, deadline) is None):
             match = BranchMatch("unknown", {})
-        if match.status == "excluded":
-            request["excluded_usage_count"] = request.get("excluded_usage_count", 0) + 1
-            continue
-        candidate = path, line, binding, call, match
-        if plan and match.status == "unknown":
-            deferred.append(candidate)
-            if len(deferred) >= 16:
-                yield from deferred
-                deferred.clear()
+        if not plan or match.status == "matched":
+            yield (*row, match)
         else:
-            yield candidate
-    yield from deferred
+            candidates.append((*row, match))
+    yield from candidates
+    yield from exclusions
 
 
-def _control(packet, path, line):
-    if not path.endswith(".vue"):
+def _handler(packet, path, line, column, deadline):
+    tree = packet.js_binding_trees.get(path)
+    if tree and not tree.root_node.has_error and column is not None:
+        fn = _request_function(tree.root_node, line, column, deadline)
+        if not fn:
+            return
+        declaration = fn
+        if fn.parent.type == "variable_declarator" and fn.parent.child_by_field_name("value") == fn:
+            declaration = fn.parent.parent
+            name = fn.parent.child_by_field_name("name")
+        else:
+            name = fn.child_by_field_name("name")
+        # Nested callbacks and local helpers are not visible to the template.
+        if name and name.type == "identifier" and declaration.parent.type == "program":
+            return declaration.start_point.row + 1, name.text.decode(), fn
         return
+    # Keep the bounded lexical fallback for pages without a usable script tree.
     lines = packet.files[path][1]
     for start in range(line, max(0, line - 18), -1):
         if start != line and lines[start - 1].startswith("}"):
             return
-        fn = re.match(r"^(?:async\s+)?function\s+([\w$]+)\s*\(", lines[start - 1])
-        if fn:
-            for at, event, expr, complete in _vue_fallback_event_observations(packet.texts[path]):
-                if complete and re.fullmatch(re.escape(fn[1]) + r"(?:\([^()]*\))?", expr.strip()):
-                    return start, fn[1], at, event
-            return
+        match = re.match(r"^(?:async\s+)?function\s+([\w$]+)\s*\(", lines[start - 1])
+        if match:
+            return start, match[1], None
+
+
+def _controls(packet, path, line, column, call, runtime, deadline, forward_plan):
+    if not path.endswith(".vue"):
+        return []
+    owner = _handler(packet, path, line, column, deadline)
+    if not owner:
+        return []
+    start, name, fn = owner
+    guards, _, status = request_conditions(call, deadline) if call else ((), (), "unresolved")
+    plan = branch_plan(fn, guards, deadline) if status == "guarded" else None
+    forwarding = forward_plan if status == "no_guard_found" and fn else None
+    controls = []
+    handler = re.compile(re.escape(name) + r"(?:\s*\([^()]*\))?")
+    for event in vue_source(packet.texts[path]).expressions:
+        if time.monotonic() >= deadline:
+            break
+        if not event.event_attribute or name in event.shadowed or "*" in event.shadowed:
+            continue
+        expr = event.expression.strip()
+        if not handler.fullmatch(expr):
+            continue
+        matched = status == "no_guard_found" and not forward_plan
+        result = None
+        if (plan or forwarding) and expr != name and len(expr) <= 512:
+            try:
+                root = runtime._package.get_parser("typescript").parse(expr.encode()).root_node
+                invocation = root.named_child(0).named_child(0) if not root.has_error else None
+            except (ValueError, RuntimeError, OSError, AttributeError, ImportError):
+                invocation = None
+            if not invocation or invocation.type != "call_expression":
+                invocation = None
+            if forwarding and invocation:
+                result = match_arguments(forwarding, call, deadline, event=(fn, invocation))
+            else:
+                result = match_arguments(plan, invocation, deadline)
+            if result.status == "excluded":
+                continue
+            # A local handler guard alone cannot prove an unresolved API guard.
+            matched = result.status == "matched" and not (plan and forward_plan)
+        controls.append((start, name, event, matched, result if matched else None))
+    return sorted(controls, key=lambda c: not c[3])
 
 
 def _page_label(packet, path, intent):
@@ -520,7 +690,8 @@ def attach_client_evidence(packet, pending, deadline):
         if site.parameters is not None:
             attach_parameters(packet, path, request, site, deadline)
     for path, request, site in requests:
-        attach_conditions(packet, path, request, site, deadline)
+        if "condition_status" not in request:
+            attach_conditions(packet, path, request, site, deadline)
     for item in pending:
         if isinstance(item, UsageEvidence):
             item.attach(packet, deadline)
@@ -535,13 +706,35 @@ def collect_clients(
     ]
     shown = 0
 
-    def show(kind, path, line, **meta):
-        control = _control(packet, path, line)
-        first = control[0] if control else line
+    def cite_site(kind, path, line, first, end, *, require_end=None, **meta):
+        """Trim optional context before packet.add can spend the budget on a partial site."""
+        lines = packet.files[path][1]
+        required = require_end or line
+        end = min(len(lines), max(end, required))
+
+        def fits(start, stop, budget):
+            for n in range(start, stop + 1):
+                budget -= len(f"{n}: {lines[n - 1]}") + 1
+                if budget < 0:
+                    return False
+            return True
+
+        if not fits(first, end, min(1600, packet.remaining // 3)):
+            first, end = line, required
+            if not fits(first, end, packet.remaining) and not any(
+                s["file_path"] == path and s["line"] <= first and s["end_line"] >= end for s in packet.snippets
+            ):
+                packet.omitted.append({"file_path": path, "line": line, "reason": "text_budget"})
+                return
+        return cite("impact", kind, path, first, end, at=line, require_end=required, identity_unverified=True, **meta)
+
+    def show(kind, path, line, *, call=None, forward_plan=None, **meta):
+        controls = _controls(packet, path, line, meta.get("column"), call, runtime, deadline, forward_plan)
+        first = controls[0][0] if controls else line
         end = line if entry_source_id else line + 4
         if entry_source_id:
             meta["entry_source_id"] = entry_source_id
-        if control:
+        if controls:
             lines = packet.files[path][1]
             for pos in range(line, min(len(lines), line + 10) + 1):
                 if re.fullmatch(r"};?\s*", lines[pos - 1]):
@@ -550,8 +743,7 @@ def collect_clients(
                 if pos > line and re.match(r"^(?:[\w<]|export\b)", lines[pos - 1]):
                     end = pos - 1
                     break
-        end = max(end, meta.get("require_end", line))
-        row = cite("impact", kind, path, first, end, at=line, identity_unverified=True, **meta)
+        row = cite_site(kind, path, line, first, end, **meta)
         if row and (heading := _page_label(packet, path, intent)):
             label = packet.add(path, heading, heading, role="client_page_label")
             if label:
@@ -559,40 +751,49 @@ def collect_clients(
                 region = _list_region(packet, path, heading)
                 if region:
                     row["list_source_id"] = region
-        button = None
-        if row and control:
-            _, handler, at, event = control
-            button = cite(
-                "impact",
-                "client_control",
-                path,
-                max(1, at - 3),
-                at + 2,
-                at=at,
+        matched_buttons = []
+        if not row:
+            return row, matched_buttons
+        for _, handler, event, matched, result in controls[:limit]:
+            at = event.attribute_line
+            end_line = event.line + len(event.source_line_starts)
+            button = cite_site(
+                "client_control", path, at, max(1, at - 3), at + 2,
+                require_end=end_line,
+                column=len(packet.files[path][1][at - 1][:event.attribute_column].encode()),
                 handler=handler,
-                event=event,
+                event=event.event_attribute,
                 caller_source_id=row["source_id"],
-                identity_unverified=True,
             )
             if button:
                 row["handler"] = handler
+                button["branch_match"] = "unknown"
                 if kind == "client_usage":
                     button.update(request_source_id=row["request_source_id"], request_line=row["request_line"],
-                                  request_column=row["request_column"], branch_match=row["branch_match"])
+                                  request_column=row["request_column"])
                     if "column" in row:
                         button["usage_column"] = row["column"]
-        return row, button
+                    if forward_plan and result:
+                        pending.append(UsageEvidence(api, request, path, button, [], result))
+                    elif matched:
+                        matched_buttons.append(button)
+                elif result:
+                    # The template expression is already cited at its physical Vue line.
+                    proof = BranchMatch(result.status, result.values, formal_spans=result.formal_spans)
+                    pending.append(UsageEvidence(path, row, path, button, [], proof))
+        return row, matched_buttons
 
     pending = []
     requests = _requests(packet, files, method, route, deadline, runtime, with_evidence=True)
     for api, line, owner, key, receiver, site in requests:
         request, _ = show(
-            "client_request", api, line, column=site.column, method=method, path_template=site.path_template,
+            "client_request", api, line, call=site.call, column=site.column, method=method, path_template=site.path_template,
             url_line=site.url_line, method_line=site.method_line, require_end=site.evidence_end,
             **({"member": key} if key else {}),
         )
         if not request:
-            break
+            continue
+        start_pending = len(pending)
         pending.append((api, request, site))
         if owner and owner[2]:
             symbol, start, end = owner[2]
@@ -616,11 +817,20 @@ def collect_clients(
             key=lambda p: not _page_label(packet, p, intent),
         )
         plan = None
-        if owner and site.conditions and evidence_plan(packet, api, site.condition_spans, deadline) is not None:
+        if (owner and site.condition_status == "guarded"
+                and evidence_plan(packet, api, site.condition_spans, deadline) is not None):
             root = packet.js_binding_trees[api].root_node
-            plan = branch_plan(_request_function(root, line, site.column, deadline), site, deadline)
+            plan = branch_plan(_request_function(root, line, site.column, deadline), site.conditions, deadline)
         consumers = _consumers(packet, pages, api, owner, key, receiver, runtime, deadline, data["scan"])
-        for path, at, binding, call, match in _branch_consumers(packet, consumers, api, plan, request, deadline):
+        for path, at, binding, call, match in _branch_consumers(packet, consumers, api, plan, deadline):
+            # Cite known matches before spending the remaining space on weaker candidates.
+            if match.status != "matched" and len(pending) > start_pending + 1 and "condition_status" not in request:
+                attach_client_evidence(packet, pending[start_pending:], deadline)
+                del pending[start_pending:]
+            if match.status == "excluded":
+                if _exclude_usage(packet, api, request, site, path, match, deadline):
+                    continue
+                match = BranchMatch("unknown", {})
             # Two branches on a single line may share the same source snippet.
             meta = {
                 "request_source_id": request["source_id"], "request_line": line, "request_column": site.column,
@@ -644,10 +854,11 @@ def collect_clients(
                     receiver=binding[0],
                     column=call.start_point.column,
                 )
-            usage, button = show("client_usage", path, at, **meta)
+            usage, matched_buttons = show("client_usage", path, at, call=call,
+                                          forward_plan=plan if match.status == "unknown" else None, **meta)
             if usage:
                 if match.values:
-                    pending.append(UsageEvidence(api, request, path, usage, button, match))
+                    pending.append(UsageEvidence(api, request, path, usage, matched_buttons, match))
                 shown += 1
             if shown >= limit:
                 break

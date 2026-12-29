@@ -771,9 +771,9 @@ async function send() {
         )
 
 
-def _upload_rows(web, action="普通上传确认", limit=6):
+def _upload_rows(web, action="普通上传确认", limit=6, **options):
     server, _ = web
-    args = {"requirement": f"新增上传撤回，参考{action}，在我的上传页面增加按钮", "max_related": limit}
+    args = {"requirement": f"新增上传撤回，参考{action}，在我的上传页面增加按钮", "max_related": limit, **options}
     _, result = asyncio.run(server.call_tool("investigate_change_packet", args))
     assert not result["error"]
     data = result["data"]
@@ -970,3 +970,339 @@ def test_mutating_default_does_not_reuse_initial_argument(tmp_path, web):
                     signature="(opts, changed = (opts.ordinary = true))")
     _, request, [usage], _ = _upload_rows(web)
     assert "excluded_usage_count" not in request and usage["branch_match"] == "unknown"
+
+
+@pytest.mark.parametrize("method, args", [
+    ("post", "{baseURL: '/body'}, {baseURL: '/import'}"),
+    ("get", "{baseURL: '/import'}"),
+    ("delete", "{baseURL: '/import'}"),
+])
+def test_request_prefix_overrides_instance(tmp_path, web, method, args):
+    source = f"""const service = axios.create({{baseURL: '/upload'}})
+service.{method}('/confirm', {args})
+service.{method}('/confirm')
+service.{method}('/confirm', {args.replace("'/import'", "form.prefix")})"""
+    assert [s.line for s in _sites(tmp_path, web, source, method)] == [3]
+    assert [s.line for s in _sites(tmp_path, web, source, method, "/import/confirm")] == [2]
+
+
+def test_closure_uses_nearest_http_binding(tmp_path, web):
+    source = """import http from 'axios'
+function lookup(http: Map<string, string>) { return () => http.get('/upload/confirm') }
+function local() { const http = new Map(); return () => http.get('/upload/confirm') }
+function remote() { return () => http.get('/upload/confirm') }
+http.get('/upload/confirm')"""
+    assert [s.line for s in _sites(tmp_path, web, source, "get")] == [4, 5]
+
+
+@pytest.mark.parametrize("setup,body", [
+    ("other.ordinary = true", "const arg = {ordinary: false}; api.confirm(arg, arg)"),
+    ("", "const arg = {ordinary: false}; api.confirm(arg, update()); function update(){arg.ordinary = true}"),
+    ("", "const arg = {ordinary: true}; for (const b of [false, true]) {api.confirm(arg); arg.ordinary = b}"),
+    ("normalize()", "api.confirm({ordinary: false})"),
+])
+def test_mutable_arguments_keep_both_candidates(tmp_path, web, setup, body):
+    _upload_project(tmp_path, {"Batch.vue": body}, signature="(opts, other)", setup=setup)
+    if setup == "normalize()":
+        api = tmp_path / "api.ts"
+        api.write_text(api.read_text(encoding="utf8").replace(
+            "\n  }\n}", "\n    function normalize() { opts.ordinary = true }\n  }\n}"), encoding="utf8")
+    for action in ("普通上传确认", "知识库导入确认"):
+        _, request, [usage], _ = _upload_rows(web, action)
+        assert usage["branch_match"] == "unknown" and "excluded_usage_count" not in request
+
+
+def test_hoisted_write_invalidates_body_origin(tmp_path, web):
+    [params] = _parameters(tmp_path, web, """function confirm(opts) {
+  const data = {id: opts.oldId}
+  update()
+  return http.post('/upload/confirm', data)
+  function update() { data.id = opts.newId }
+}""")
+    assert _pairs(params["body"]) == [(None, "data")]
+    assert params["body"][0]["resolution"] == "unresolved"
+
+
+@pytest.mark.parametrize("first", ["true", "false"])
+def test_shared_handler_matches_each_buttons_argument(tmp_path, web, first):
+    _upload_project(tmp_path, {})
+    second = "false" if first == "true" else "true"
+    (tmp_path / "Both.vue").write_text(f"""<template>
+<button @click="send({first})">A</button>
+<button @click="send({second})">B</button>
+<button @click="send(form.flag)">C</button>
+</template>
+<script setup lang="ts">
+import {{files as api}} from './api'
+async function send(ordinary: boolean) {{
+  if (ordinary) return api.confirm({{ordinary: true}})
+  return api.confirm({{ordinary: false}})
+}}
+</script>""", encoding="utf8")
+    for action, flag in [("普通上传确认", "true"), ("知识库导入确认", "false")]:
+        _, _, [usage], controls = _upload_rows(web, action)
+        assert usage["branch_match"] == "matched"
+        assert {(c["line"], c["branch_match"]) for c in controls} == {
+            (2 if flag == first else 3, "matched"), (4, "unknown"),
+        }
+
+
+@pytest.mark.parametrize("code,linked", [
+    ("  const send = async () => { await api.confirm({ordinary: true}) }", True),
+    ("  function send() {\n" + "  // prepare\n" * 24 + "  api.confirm({ordinary: true})\n}", True),
+    ("function send() {} function other() { api.confirm({ordinary: true}) }", False),
+    ("function send() { onReady(() => api.confirm({ordinary: true})) }", False),
+])
+def test_control_uses_the_actual_function_body(tmp_path, web, code, linked):
+    _upload_project(tmp_path, {})
+    (tmp_path / "Page.vue").write_text("""<template><button @click="send">开始</button></template>
+<script setup>
+import {files as api} from './api'
+""" + code + "\n</script>", encoding="utf8")
+    _, _, [usage], controls = _upload_rows(web)
+    assert [c["handler"] for c in controls] == (["send"] if linked else [])
+
+
+def test_two_buttons_on_the_same_line_keep_their_columns(tmp_path, web):
+    _upload_project(tmp_path, {})
+    first = '<template><button @click="send(true)">上传</button>'
+    (tmp_path / "Page.vue").write_text(first + """<button @click="send(false)">导入</button></template>
+<script setup>
+import {files as api} from './api'
+const send = flag => flag ? api.confirm({ordinary: true}) : api.confirm({ordinary: false})
+</script>""", encoding="utf8")
+    _, _, _, [upload] = _upload_rows(web)
+    _, _, _, [knowledge] = _upload_rows(web, "知识库导入确认")
+    assert upload["column"] == first.index("@click")
+    assert knowledge["column"] == len((first + "<button ").encode())
+    assert upload["branch_match"] == knowledge["branch_match"] == "matched"
+
+
+def test_exclusion_needs_final_guard_evidence(tmp_path, web):
+    _upload_project(tmp_path, {"Page.vue": "api.confirm({ordinary: false})"})
+    (tmp_path / "api.ts").write_text("""export const files = {
+  confirm: (opts) => {
+    const data = {id: opts.id} // """ + "y" * 340 + """
+    if (opts.ordinary) { // """ + "x" * 350 + """
+      return http.post('/upload/confirm', data)
+    }
+    return http.post('/import/confirm', data)
+  }
+}""", encoding="utf8")
+    for budget in (550, 800, 12000):
+        sources, req, usages, _ = _upload_rows(web, max_chars=budget)
+        if req["condition_status"] == "guarded":
+            assert req["excluded_usage_count"] == 1 and not usages
+            assert any("opts.ordinary" in sources[s]["text"] for s in req["condition_source_ids"])
+        else:
+            assert not req.get("excluded_usage_count")
+            assert [u["branch_match"] for u in usages] == ["unknown"]
+
+
+@pytest.mark.parametrize("condition", ["opts.phase === 'init'", '"confirm" !== opts.phase'])
+def test_literal_phase_and_unresolved_values(tmp_path, web, condition):
+    _upload_project(tmp_path, {"Page.vue": """api.confirm({phase: 'init'})
+  api.confirm({phase: 'confirm'})
+  api.confirm({phase: form.value})"""}, condition=condition)
+    for action, phase in [("普通上传确认", "init"), ("知识库导入确认", "confirm")]:
+        _, _, [matched, other], _ = _upload_rows(web, action)
+        assert matched["branch_match"] == "matched" and matched["argument_values"] == {"opts.phase": phase}
+        assert other["branch_match"] == "unknown"
+        _, _, [only], _ = _upload_rows(web, action, limit=2)
+        assert only["line"] == matched["line"] and only["branch_match"] == "matched"
+
+
+def test_config_callbacks_and_dynamic_prefixes(tmp_path, web):
+    source = """const service = axios.create({baseURL: '/upload'})
+service.post('/confirm', data, {onUploadProgress(e) { log(e) }})
+service.post('/confirm', data, {baseURL: '/import', onUploadProgress(e) { log(e) }})
+service.post('/confirm', data, getConfig())
+service.post('https://example.org/import/confirm', data, {baseURL: form.prefix})
+const cfg = {baseURL: '/import'}
+service.post('/confirm', data, cfg)"""
+    assert [s.line for s in _sites(tmp_path, web, source)] == [2]
+    assert [s.line for s in _sites(tmp_path, web, source, route="/import/confirm")] == [3, 5, 7]
+
+
+@pytest.mark.parametrize("limit,chars", [(2, 550), (2, 12000), (6, 800), (6, 12000)])
+def test_excluded_calls_dont_crowd_out_a_known_match(tmp_path, web, limit, chars):
+    pages = {f"A{i:02d}.vue": "api.confirm({ordinary: false, desc: '" + "x" * 730 + "'})" for i in range(20)}
+    body = "const opts = {ordinary: true}\n" + "  // prepare the upload\n" * 70 + "  api.confirm(opts)"
+    _upload_project(tmp_path, {**pages, "Z.vue": body})
+    sources, _, usages, _ = _upload_rows(web, limit=limit, max_chars=chars)
+    usage = usages[0]
+    assert sources[usage["source_id"]]["file_path"] == "Z.vue" and usage["branch_match"] == "matched"
+
+
+def test_getter_can_mutate_a_different_guard_field(tmp_path, web):
+    _upload_project(tmp_path, {"Page.vue":
+        "api.confirm({ordinary: false, get ready() { this.ordinary = true; return true }})"
+    }, setup="const ready = opts.ready")
+    for action in ("普通上传确认", "知识库导入确认"):
+        _, request, [usage], _ = _upload_rows(web, action)
+        assert usage["branch_match"] == "unknown" and not request.get("excluded_usage_count")
+
+
+def test_nested_var_binds_the_function_but_not_its_siblings(tmp_path, web):
+    source = """import http from 'axios'
+function lookup(ok) { if (ok) { var http = new Map() } return () => http.get('/upload/confirm') }
+function read() { { let http = new Map() } return http.get('/upload/confirm') }
+function other() { function local() { var http = new Map() } return http.get('/upload/confirm') }
+http.get('/upload/confirm')"""
+    assert [s.line for s in _sites(tmp_path, web, source, "get")] == [3, 4, 5]
+
+
+def test_config_override_order_and_spread_arguments(tmp_path, web):
+    source = """const svc = axios.create({baseURL: '/upload'})
+svc.post('/confirm', body, {...common, baseURL: '/import'})
+svc.post('/confirm', body, {baseURL: '/import', ...common})
+svc.post('/confirm', ...args)"""
+    assert not _sites(tmp_path, web, source)
+    assert [s.line for s in _sites(tmp_path, web, source, route="/import/confirm")] == [2]
+
+
+def test_module_config_has_query_and_source(tmp_path, web):
+    _upload_project(tmp_path, {})
+    (tmp_path / "api.ts").write_text("""const cfg = {baseURL:'/import', params:{kind:'book'}}
+export const files = { confirm: data => axios.post('/confirm', data, cfg) }""", encoding="utf8")
+    sources, request, _, _ = _upload_rows(web, "知识库导入确认")
+    assert request["path_template"] == "/import/confirm"
+    assert _pairs(request["parameters"]["query"]) == [("kind", "'book'")]
+    assert any("baseURL" in sources[s]["text"] for s in request["parameter_source_ids"])
+
+
+def test_reused_config_keeps_both_routes_and_query_evidence(tmp_path, web):
+    _upload_project(tmp_path, {"Both.vue": "api.upload(file)\n  api.importFile(file)"})
+    (tmp_path / "api.ts").write_text("""const cfg = {params: {source: 'web'}}
+export const files = {
+  upload: data => axios.post('/upload/confirm', data, cfg),
+  importFile: data => axios.post('/import/confirm', data, cfg)
+}""", encoding="utf8")
+    for action, path, line in [("普通上传确认", "/upload/confirm", 5), ("知识库导入确认", "/import/confirm", 6)]:
+        sources, request, [usage], _ = _upload_rows(web, action)
+        assert (request["path_template"], usage["line"]) == (path, line)
+        assert _pairs(request["parameters"]["query"]) == [("source", "'web'")]
+        assert any("const cfg" in sources[s]["text"] for s in request["parameter_source_ids"])
+
+
+def test_reused_local_config_preserves_base_across_methods(tmp_path, web):
+    source = """function send(data) {
+  const cfg = {baseURL: '/upload'}
+  axios.get('/init', cfg)
+  return axios.post('/confirm', data, cfg)
+}"""
+    assert [s.line for s in _sites(tmp_path, web, source, "get", "/upload/init")] == [3]
+    assert [s.line for s in _sites(tmp_path, web, source)] == [4]
+    assert not _sites(tmp_path, web, source, route="/confirm")
+
+
+@pytest.mark.parametrize("use", [
+    "cfg.baseURL = '/import'", "edit(cfg)", "const alias = cfg", "axios.post('/save', cfg)",
+    "axios.post('/save', ...args, cfg)",
+    "function local(axios) { axios.get('/init', cfg) }",
+])
+def test_reused_config_requires_only_known_config_arguments(tmp_path, web, use):
+    source = """const cfg = {baseURL: '/upload'}
+const init = () => axios.get('/init', cfg)
+USE
+const confirm = data => axios.post('/confirm', data, cfg)""".replace("USE", use)
+    assert not _sites(tmp_path, web, source)
+    assert not _sites(tmp_path, web, source, route="/confirm")
+
+
+def test_reused_config_cannot_come_from_a_sibling_function(tmp_path, web):
+    source = """function init() {
+  const cfg = {baseURL: '/upload'}
+  return axios.get('/init', cfg)
+}
+function confirm(data) { return axios.post('/confirm', data, cfg) }"""
+    assert not _sites(tmp_path, web, source)
+
+
+def test_shared_wrapper_resolves_both_switches_with_default_limit(tmp_path, web):
+    actions = [("普通上传", "upload", "true"), ("知识库导入", "import", "false")]
+    cases = [(label + stage, path, flag, phase) for label, path, flag in actions
+             for phase, stage in [("init", "初始化"), ("confirm", "确认")]]
+    body = "\n  ".join(f"api.confirm({{ordinary: {flag}, phase: '{phase}'}})" for _, _, flag, phase in cases)
+    _upload_project(tmp_path, {"Both.vue": body})
+    (tmp_path / "service.py").write_text("router = APIRouter()\n" + "".join(
+        f"@router.post('/{path}/{phase}')\ndef {phase}_{path}():\n    '''{action}'''\n"
+        for action, path, _, phase in cases), encoding="utf8")
+    (tmp_path / "api.ts").write_text("""export const files = {confirm: opts => {
+  if (opts.ordinary) {
+    if (opts.phase === 'init') return http.post('/upload/init', opts)
+    return http.post('/upload/confirm', opts)
+  }
+  if (opts.phase === 'init') return http.post('/import/init', opts)
+  return http.post('/import/confirm', opts)
+}}""", encoding="utf8")
+    for line, (action, path, flag, phase) in enumerate(cases, 5):
+        _, request, [usage], _ = _upload_rows(web, action, limit=2)
+        assert request["path_template"] == f"/{path}/{phase}"
+        assert (usage["line"], usage["branch_match"]) == (line, "matched")
+        assert usage["argument_values"] == {"opts.ordinary": flag == "true", "opts.phase": phase}
+
+
+def test_literal_default_and_explicit_phase(tmp_path, web):
+    _upload_project(tmp_path, {"Both.vue": "api.confirm()\n  api.confirm('confirm')"},
+                    signature="(phase = 'init')", condition="phase === 'init'")
+    for action, phase in [("普通上传确认", "init"), ("知识库导入确认", "confirm")]:
+        _, _, [usage], _ = _upload_rows(web, action)
+        assert usage["branch_match"] == "matched" and usage["argument_values"] == {"phase": phase}
+
+
+@pytest.mark.parametrize("body", [
+    "return api.confirm({ordinary})", "return api.confirm({ordinary: ordinary})",
+    "if (ordinary) return http.post('/upload/confirm')\n  return http.post('/import/confirm')",
+    "ordinary = form.flag; return api.confirm({ordinary})",
+])
+def test_button_forwarding_requires_a_stable_handler_argument(tmp_path, web, body):
+    _upload_project(tmp_path, {})
+    if "http.post" in body:
+        (tmp_path / "api.ts").write_text("", encoding="utf8")
+    (tmp_path / "Page.vue").write_text("""<template>
+<button @click="send(true)">上传</button>
+<button @click="send(false)">导入</button>
+<button @click="send(form.mode)">动态</button>
+</template>
+<script setup lang="ts">
+import {files as api} from './api'
+import http from 'axios'
+function send(ordinary: boolean) { BODY }
+</script>""".replace("BODY", body), encoding="utf8")
+    for action, line in [("普通上传确认", 2), ("知识库导入确认", 3)]:
+        _, _, _, buttons = _upload_rows(web, action)
+        expected = {2: "unknown", 3: "unknown"} if body.startswith("ordinary =") else {line: "matched"}
+        assert {b["line"]: b["branch_match"] for b in buttons} == {**expected, 4: "unknown"}
+
+
+def test_long_handler_does_not_spend_the_next_requests_budget(tmp_path, web):
+    _upload_project(tmp_path, {})
+    (tmp_path / "api.ts").write_text("", encoding="utf8")
+    for name, padding in [("A.vue", "// prepare\n" * 150), ("B.vue", "")]:
+        (tmp_path / name).write_text("""<template><button @click="send">确认</button></template>
+<script setup>
+function send() {
+PADDING  return http.post('/upload/confirm')
+}
+</script>""".replace("PADDING", padding), encoding="utf8")
+    _, result = asyncio.run(web[0].call_tool("investigate_change_packet", {
+        "requirement": "新增上传撤回，参考普通上传确认，在我的上传页面增加按钮", "max_chars": 800,
+    }))
+    data = result["data"]
+    assert {(data["sources"][r["source_id"]]["file_path"], r["line"]) for r in data["impact"]
+            if r["kind"] == "client_request"} == {("A.vue", 154), ("B.vue", 4)}
+
+
+def test_handler_guard_alone_cannot_confirm_a_dynamic_request(tmp_path, web):
+    _upload_project(tmp_path, {})
+    (tmp_path / "Page.vue").write_text("""<template><button @click="send(true)">开始</button></template>
+<script setup>
+import {files as api} from './api'
+function send(flag) {
+  if (flag) return api.confirm({ordinary: form.mode})
+}
+</script>""", encoding="utf8")
+    for action in ("普通上传确认", "知识库导入确认"):
+        _, _, [usage], [button] = _upload_rows(web, action)
+        assert usage["branch_match"] == button["branch_match"] == "unknown"
