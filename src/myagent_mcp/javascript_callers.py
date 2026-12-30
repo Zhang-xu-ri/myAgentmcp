@@ -5,8 +5,10 @@ Explicit relative imports are navigation, not proof of runtime dispatch.
 from __future__ import annotations
 
 import time
+from collections import deque
 from itertools import chain, islice
 
+from .javascript_callbacks import async_steps, registration
 from .javascript_flow import CALLABLES
 
 
@@ -329,12 +331,12 @@ def _scan_references(root, deadline, *, wanted=None):
         return references, uncertain
 
 
-def _direct_calls(scan, wanted, candidate, deadline, *, exact=None):
+def _direct_calls(scan, wanted, candidate, deadline, *, exact=None, callbacks=None):
     """Resolve after collecting bindings, including declarations after calls."""
     if scan is None:
         return None, 'time_or_node_budget'
     references, uncertain = scan
-    bindings, targets, calls, writes = {}, [], [], []
+    bindings, targets, calls, writes, arguments = {}, [], [], [], []
     for node, scopes in references.get(wanted, ()):
         if time.monotonic() >= deadline:
             return None, 'time_or_node_budget'
@@ -344,6 +346,10 @@ def _direct_calls(scan, wanted, candidate, deadline, *, exact=None):
             if args and args.type == 'arguments':
                 calls.append((parent, scopes))
             continue
+        if callbacks is not None and node.type == 'identifier' and parent.type in (
+            'arguments', 'parenthesized_expression', 'as_expression', 'satisfies_expression', 'non_null_expression'
+        ):
+            arguments.append((node, scopes))
         scope = _binding_scope(node, scopes)
         if scope == 'write':
             writes.append(scopes)
@@ -367,7 +373,20 @@ def _direct_calls(scan, wanted, candidate, deadline, *, exact=None):
         if resolves_here(chain):
             owner = _function_scope(chain, call)
             resolved.append((call, owner if owner.type != 'program' else None))
+    receivers = {}
+    for node, scopes in arguments:
+        if time.monotonic() >= deadline:
+            return None, 'time_or_node_budget'
+        if resolves_here(scopes) and (edge := registration(node, scan, deadline, scopes, receivers)):
+            callbacks.append(edge)
     return (statement, fn, resolved), 'candidate' if uncertain else 'lexical'
+
+
+def _chain_calls(scan, wanted, candidate, deadline, *, exact=None):
+    """Resolve registrations against the same binding, separately from actual calls."""
+    callbacks = []
+    direct, status = _direct_calls(scan, wanted, candidate, deadline, exact=exact, callbacks=callbacks)
+    return (*direct, callbacks) if direct else None, status
 
 
 def _caller_label(owner):
@@ -534,7 +553,7 @@ def _anonymous_default(owner):
 
 def _caller_chains(scan, path, name, target, cache, deadline, max_depth, max_paths, traces, *, imports=None):
     """Share exact lookups across paths, but detect cycles only on the active path."""
-    paths, imported = [], {}
+    paths, callback_paths, pending, imported = [], [], deque(), {}
     reasons = imports.reasons if imports else set()
     remaining = 256
 
@@ -551,49 +570,84 @@ def _caller_chains(scan, path, name, target, cache, deadline, max_depth, max_pat
             # An edge may have been resolved before another import exhausted the budget.
             stop = stop or 'time_budget'
         key = (file, fn)
-        remote = ()
+        refs = imports.scans[file] if imports else scan
+        remote, registrations, binding = (), [], 'lexical'
         if not stop:
             if key not in cache:
-                refs = imports.scans[file] if imports else scan
-                cache[key] = _direct_calls(refs, names[0].encode('utf8'), None, deadline, exact=fn)
+                cache[key] = _chain_calls(refs, names[0].encode('utf8'), None, deadline, exact=fn)
             local, binding = cache[key]
             if imports and local:
                 if key not in imported:
-                    edges = imports.callers(file, local[0], names[0].encode('utf8'))
-                    imported[key] = list(islice(edges, max_paths+1))
-                remote = imported[key]
+                    calls, handlers = [], []
+                    for edge in imports.callers(file, local[0], names[0].encode('utf8')):
+                        if 'callback' in edge[-1]:
+                            if len(handlers) <= max_paths:
+                                handlers.append(edge)
+                        else:
+                            calls.append(edge)
+                            if len(calls) > max_paths:
+                                break
+                    imported[key] = calls, handlers
+                remote, handlers = imported[key]
+                registrations.extend(handlers)
+            if local:
+                registrations.extend((file, call, owner, binding, {'callback': info})
+                                     for call, owner, info in local[3][:max_paths+1])
             if not local:
                 stop = binding
             elif not local[2] and not remote:
                 stop = 'no_caller_found' if imports else 'no_local_caller'
             elif len(sites) >= max_depth:
                 stop = 'depth_limit'
+        elif stop in ('anonymous_callback', 'unbound_function'):
+            inline = registration(fn, refs, deadline)
+            if inline:
+                call, owner, info = inline
+                registrations.append((file, call, owner, binding, {'callback': info}))
+
+        # Trace registration edges after direct calls so they cannot displace ordinary paths.
+        via_callback = any('callback' in s for s in sites)
+        if registrations and len(sites) < max_depth:
+            pending.append((registrations, file, fn, ancestors, names, sites, steps, binding))
+            if stop and (via_callback or not sites):
+                return True
+        elif registrations:
+            reasons.add('depth_limit')
+            if via_callback:
+                stop = 'depth_limit'
         if stop:
             if stop in ('depth_limit', 'time_or_node_budget'):
                 reasons.add(stop)
             if imports and not any('import_line' in s for s in sites):
                 return stop != 'time_budget'
-            if len(paths) >= max_paths:
+            output = callback_paths if via_callback else paths
+            if len(output) >= max_paths:
                 reasons.add('path_limit')
                 return False
-            paths.append({'functions': names, 'sites': sites, 'stop_reason': stop,
-                          'resolution': 'candidate' if stop == 'candidate' else 'lexical'})
-            traces.append((paths[-1], steps))
+            row = {'functions': names, 'sites': sites, 'stop_reason': stop,
+                   'resolution': 'candidate' if via_callback or stop == 'candidate' else 'lexical'}
+            if modes := async_steps(steps, sites):
+                row['async_steps'] = modes
+            output.append(row)
+            traces.append((row, steps))
             return stop not in ('time_or_node_budget', 'time_budget')
 
-        ancestors = (*ancestors, key)
         nearby = ((file, call, owner, binding, {}) for call, owner in local[2])
-        for source, call, owner, edge, evidence in chain(remote, nearby):
+        return follow(chain(remote, nearby), file, fn, ancestors, names, sites, steps, binding)
+
+    def follow(edges, file, fn, ancestors, names, sites, steps, binding):
+        ancestors = (*ancestors, (file, fn))
+        for source, call, owner, edge, evidence in edges:
             caller, reason = _chain_caller(owner)
-            site = {'line': call.start_point.row+1, 'column': call.start_point.column}
+            site = {'line': call.start_point.row+1, 'column': call.start_point.column, **evidence}
             labels = names
             if imports:
-                site.update(file_path=source, **evidence)
+                site['file_path'] = source
                 if reason == 'anonymous_callback' and (stmt := _anonymous_default(owner)):
                     # Only the export can be referenced. Never look up a bare name in this file.
-                    cache[(source, owner)] = ((stmt, owner, ()), 'lexical')
+                    cache[(source, owner)] = ((stmt, owner, (), ()), 'lexical')
                     caller, reason = '<default>', None
-                if names[0] == '<default>' and evidence:
+                if names[0] == '<default>' and 'local_name' in evidence:
                     labels = [evidence['local_name'], *names[1:]]
             if binding == 'candidate' or edge == 'candidate':
                 reason = 'candidate'
@@ -605,9 +659,14 @@ def _caller_chains(scan, path, name, target, cache, deadline, max_depth, max_pat
         return True
 
     visit(path, target, (), [name], [], [])
+    # A registration may itself be inside another callback. Visits share the original budget.
+    while pending:
+        if not follow(*pending.popleft()):
+            break
     if time.monotonic() >= deadline:
         reasons.add('time_budget')
     return {'file_path': path, 'paths': paths, 'max_depth': max_depth,
+            **({'callback_paths': callback_paths} if callback_paths else {}),
             'truncated': bool(reasons), 'truncated_reasons': sorted(reasons),
             'files_scanned': imports.files_scanned if imports else 1,
             'files_skipped': imports.files_skipped if imports else 0,
@@ -638,10 +697,11 @@ def javascript_same_file_callers(source: str, path: str, target: dict, *, runtim
         return incomplete(status if not root else 'target_not_found')
     wanted = target['name'].encode('utf8')
     scan = _scan_references(root, deadline, wanted=None if trace else wanted)
-    direct, resolution = _direct_calls(scan, wanted, target, deadline)
+    lookup = _chain_calls if trace else _direct_calls
+    direct, resolution = lookup(scan, wanted, target, deadline)
     if not direct:
         return incomplete(resolution)
-    _, fn, calls = direct
+    _, fn, calls = direct[:3]
     callers = {}
     for call, owner in calls:
         if time.monotonic() >= deadline:
@@ -667,7 +727,7 @@ def javascript_same_file_callers(source: str, path: str, target: dict, *, runtim
         traces, scans = [], {path: scan}
         cache = {(path, fn): (direct, resolution)}
         depth, limit = min(max_depth, 8), min(max_paths, 8)
-        if calls:
+        if calls or direct[3]:
             result['chains'] = _caller_chains(scan, path, target['name'], fn, cache, deadline, depth, limit, traces)
         if packet is not None:
             from .javascript_import_callers import ImportCallers
@@ -675,7 +735,7 @@ def javascript_same_file_callers(source: str, path: str, target: dict, *, runtim
             imports = ImportCallers(packet, runtime, cutoff, path, scan)
             cross = _caller_chains(scan, path, target['name'], fn, cache, cutoff, depth, limit, traces, imports=imports)
             scans = imports.scans
-            if cross['paths'] or cross['truncated']:
+            if cross['paths'] or cross.get('callback_paths') or cross['truncated']:
                 result['cross_file_chains'] = cross
         if traces:
             from .javascript_arguments import attach_argument_flows

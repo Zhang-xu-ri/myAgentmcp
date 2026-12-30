@@ -1227,3 +1227,258 @@ function submit() {{ const {flag} = true; if ({flag}) uploadFile(); uploadFile()
     assert guarded['sites'][0]['argument_values'] == {flag: True}
     assert guarded['branch_match'] == 'matched'
     assert 'branch_match' not in plain and 'conditions' not in plain['sites'][0]
+
+
+@pytest.mark.parametrize('file', ['api.js', 'api.ts'])
+def test_js06_promise_registration_is_separate_from_direct_calls(js, file):
+    source = """function uploadFile(file) {}
+function submit(file) {
+  validate(file).then(result => uploadFile(result))
+}
+function click() { submit('photo') }"""
+    assert _lookup(js, source, path=file)[0] == []
+    chains = _chains(js, source, path=file)
+    [direct] = chains['paths']
+    assert direct['functions'] == ['<anonymous>', 'uploadFile']
+    assert direct['stop_reason'] == 'anonymous_callback'
+    [path] = chains['callback_paths']
+    assert path['functions'] == ['click', 'submit', '<anonymous>', 'uploadFile']
+    assert path['resolution'] == 'candidate'
+    site = path['sites'][1]
+    assert (site['line'], site['column']) == (3, 2)
+    cb = site['callback']
+    assert (cb['method'], cb['trigger'], cb['timing']) == ('then', 'fulfilled', 'async')
+    assert cb['receiver'] == 'validate(file)' and cb['position'] == 1
+    assert _argument_rows(path, 1)['result']['source'] == 'fulfilled_value'
+    assert _argument_rows(path)['file']['status'] == 'unknown'
+
+
+@pytest.mark.parametrize('expression,method,trigger,timing', [
+    ('task.then(uploadFile)', 'then', 'fulfilled', 'async'),
+    ('task.then(null, uploadFile)', 'then', 'rejected', 'async'),
+    ('task.catch(uploadFile)', 'catch', 'rejected', 'async'),
+    ('task.finally(uploadFile)', 'finally', 'settled', 'async'),
+    ('setTimeout(uploadFile, 50)', 'setTimeout', 'delay', 'async'),
+    ('window.setInterval(uploadFile, 20)', 'setInterval', 'interval', 'async'),
+    ('items.map(uploadFile)', 'map', 'per_element', 'sync'),
+    ('items.forEach(uploadFile)', 'forEach', 'per_element', 'sync'),
+])
+def test_js06_named_registration_only(js, expression, method, trigger, timing):
+    source = f"""function uploadFile(item) {{}}
+function submit() {{ {expression} }}"""
+    assert _lookup(js, source) == ([], [])
+    chains = _chains(js, source)
+    assert chains['paths'] == []
+    [path] = chains['callback_paths']
+    assert path['functions'] == ['submit', 'uploadFile']
+    cb = path['sites'][0]['callback']
+    assert (cb['method'], cb['trigger'], cb['timing']) == (method, trigger, timing)
+    assert _argument_rows(path)['item']['status'] == 'unknown'
+
+
+def test_js06_await_and_async_are_independent_of_callback_edges(js):
+    paths = _chains(js, """async function uploadFile(data) {}
+async function submit() { await (uploadFile(1)); await check(uploadFile(2)) }
+function retry() { return uploadFile(3) }""")['paths']
+    assert [p['async_steps'][0]['awaited'] for p in paths] == [True, False, False]
+    assert all(p['async_steps'][0]['callee_async'] for p in paths)
+    assert [_argument_rows(p)['data']['value'] for p in paths] == [1, 2, 3]
+
+
+def test_js06_nested_callbacks_and_timer_arguments(js):
+    chains = _chains(js, """function uploadFile(flag) {}
+function submit() {
+  items.forEach(item => setTimeout(function later(enabled) {
+    if (enabled) uploadFile(enabled)
+  }, 100, true))
+}""")
+    [path] = chains['callback_paths']
+    assert path['functions'] == ['submit', '<anonymous>', 'later', 'uploadFile']
+    assert [s['callback']['method'] for s in path['sites'][:2]] == ['forEach', 'setTimeout']
+    assert path['sites'][1]['callback']['delay_expression'] == '100'
+    assert _argument_rows(path, 0)['item']['source'] == 'element'
+    assert _argument_rows(path, 1)['enabled']['value'] is True
+    assert _argument_rows(path)['flag']['value'] is True
+    assert path['sites'][-1]['branch_match'] == 'matched'
+
+
+def test_js06_named_handler_preserves_scope_and_mixed_direct_calls(js):
+    source = """function uploadFile(id) {}
+const send = id => uploadFile(id)
+function submit() { task.then(send); send(7) }
+function mock(send) { task.then(send) }
+function shadow(uploadFile) { setTimeout(uploadFile, 1) }"""
+    chains = _chains(js, source)
+    [direct] = chains['paths']
+    [cb] = chains['callback_paths']
+    assert cb['functions'] == direct['functions'] == ['submit', 'send', 'uploadFile']
+    assert _argument_rows(direct)['id']['value'] == 7
+    assert _argument_rows(cb)['id']['status'] == 'unknown'
+
+
+def test_js06_cross_file_callback_alias_and_registration_guard(js):
+    evidence = _cross_context(js, {
+        'api.ts': 'export function uploadFile(file) {}',
+        'service.ts': """import { uploadFile as send } from './api'
+export function check(active) { if (active) validate().then(send) }""",
+        'page.ts': """import {check} from './service'
+function submit() { check(true) }
+function retry() { check(false) }""",
+    })
+    paths = evidence['javascript_cross_file_chains']['callback_paths']
+    assert [p['functions'] for p in paths] == [['submit', 'check', 'uploadFile'], ['retry', 'check', 'uploadFile']]
+    assert [p['sites'][-1]['branch_match'] for p in paths] == ['matched', 'excluded']
+    assert paths[0]['sites'][-1]['local_name'] == 'send'
+    assert paths[0]['sites'][-1]['file_path'] == 'service.ts'
+    assert paths[0]['branch_match'] == 'unknown'
+
+
+@pytest.mark.parametrize('source', [
+    'function submit(setTimeout) { setTimeout(uploadFile, 10) }',
+    'function submit(window) { window.setInterval(() => uploadFile(), 10) }',
+    'function submit() { later(() => uploadFile()) }',
+    'function submit() { const task = {then(cb){}}; task.then(uploadFile) }',
+    'function submit() { items.map(other, uploadFile); task.then(f, g, uploadFile) }',
+    'function submit() { task.then(...handlers, uploadFile) }',
+    'function submit() { task.then(uploadFile()) }',
+    'function submit() { obj.setTimeout(uploadFile, 10) }',
+    'function submit() { task.then(() => () => uploadFile()) }',
+])
+def test_js06_no_registration_for_shadowed_or_unrelated_uses(js, source):
+    result = javascript_same_file_callers(
+        'function uploadFile() {}\n'+source, 'api.ts', {'name': 'uploadFile'}, runtime=js.index.tree_sitter,
+        deadline=time.monotonic()+5, max_depth=5)
+    assert 'callback_paths' not in result.get('chains', {})
+
+
+def test_js06_nearest_binding_and_separate_callback_slots(js):
+    paths = _chains(js, """function uploadFile() {}
+const task = {then() {}}
+function submit(task) { task.then((uploadFile), uploadFile as Handler) }""")['callback_paths']
+    assert [p['sites'][0]['callback']['trigger'] for p in paths] == ['fulfilled', 'rejected']
+
+
+def test_js06_outer_condition_and_inner_guard_have_different_scopes(js):
+    paths = _chains(js, """function uploadFile(data) {}
+function send(flag) {
+  if (flag) task.then(result => { if (result.ok) uploadFile(flag) })
+}
+function submit() { send(true); send(false) }""")['callback_paths']
+    assert [p['sites'][1]['branch_match'] for p in paths] == ['matched', 'excluded']
+    assert [p['branch_match'] for p in paths] == ['unknown', 'excluded']
+    for path in paths:
+        assert [c['expression'] for c in path['sites'][2]['conditions']] == ['result.ok']
+        assert path['sites'][2]['branch_match'] == 'unknown'
+    assert _argument_rows(paths[0])['data']['value'] is True
+
+
+@pytest.mark.parametrize('before,after', [
+    ('', 'flag = false'),
+    ('', 'arguments[0] = false'),
+    ('const run = () => { flag = false }', 'run()'),
+])
+def test_js06_late_closure_writes_do_not_leak_original_values(js, before, after):
+    [path] = _chains(js, f"""function uploadFile(data) {{}}
+function send(flag) {{ {before}; setTimeout(() => uploadFile(flag), 100); {after} }}
+function submit() {{ send(true) }}""")['callback_paths']
+    assert _argument_rows(path)['data']['status'] == 'unknown'
+
+
+def test_js06_timer_argument_sources_do_not_include_delay_or_unsafe_objects(js):
+    paths = _chains(js, """function uploadFile(data) {}
+function submit() {
+  const p = {flag: true}
+  setTimeout(uploadFile, 20, p)
+  p.flag = false
+  setInterval(uploadFile, ...args)
+  globalThis.setTimeout(uploadFile, 5, 'photo')
+}""")['callback_paths']
+    assert [_argument_rows(p)['data']['status'] for p in paths] == ['unknown', 'unknown', 'known']
+    assert _argument_rows(paths[-1])['data']['value'] == 'photo'
+
+
+def test_js06_implicit_callback_arguments_ignore_defaults_and_this_arg(js):
+    paths = _chains(js, """function uploadFile(item = true, index = 1, list) {}
+function submit() { rows.map(uploadFile, false); task.then(uploadFile) }""")['callback_paths']
+    assert [row['source'] for row in paths[0]['parameter_flow'][0]['arguments']] == [
+        'element', 'index', 'collection']
+    assert all(row['status'] == 'unknown' and row['expression'] is None
+               for p in paths for row in p['parameter_flow'][0]['arguments'])
+
+
+def test_js06_callbacks_preserve_direct_budget_and_bound_cycles(js):
+    source = """function uploadFile() {}
+function submit() { setTimeout(uploadFile, 10); task.then(uploadFile); uploadFile() }"""
+    limited = _chains(js, source, max_paths=1)
+    assert len(limited['paths']) == len(limited['callback_paths']) == 1
+    assert 'path_limit' in limited['truncated_reasons']
+    deep = _chains(js, """function uploadFile() {}
+function submit() { task.then(() => items.map(() => uploadFile())) }""", max_depth=2)
+    assert 'depth_limit' in deep['truncated_reasons']
+    assert len(deep['callback_paths'][0]['sites']) == 2
+    cycle = _chains(js, 'function uploadFile() { setTimeout(uploadFile, 20) }')
+    assert cycle['callback_paths'][0]['stop_reason'] == 'cycle'
+
+
+def test_js06_anonymous_default_callback_resumes_through_import(js):
+    result = _cross_context(js, {
+        'api.ts': 'export function uploadFile(file) {}',
+        'service.ts': "import {uploadFile} from './api'; export default xs => xs.map(x => uploadFile(x))",
+        'page.ts': "import run from './service'; function submit(){ run(items) }",
+    })['javascript_cross_file_chains']
+    assert result['paths'][0]['stop_reason'] == 'anonymous_callback'
+    [path] = result['callback_paths']
+    assert path['functions'] == ['submit', 'run', '<anonymous>', 'uploadFile']
+    assert path['sites'][1]['file_path'] == 'service.ts'
+    assert path['sites'][1]['callback']['method'] == 'map'
+
+
+def test_js06_mcp_callbacks_survive_indexed_and_compact_views(js, tmp_path):
+    import asyncio
+    from myagent_mcp.server import create_server
+
+    (tmp_path / 'api.ts').write_text('export async function uploadFile(data) {}', encoding='utf8')
+    (tmp_path / 'page.ts').write_text("""import { uploadFile as send } from './api'
+async function submit() { await ready().then(send) }""", encoding='utf8')
+    server, engine = create_server(str(tmp_path), auto_index=False)
+    try:
+        def lookup(**options):
+            params = {'path': 'api.ts', 'symbol': 'uploadFile', **options}
+            _, result = asyncio.run(server.call_tool('code_context', params))
+            assert not result['error']
+            return result['data']
+
+        key = 'javascript_cross_file_chains'
+        full = lookup(mode='source', response_detail='full')['test_evidence'][key]
+        assert full['paths'] == []
+        [path] = full['callback_paths']
+        assert path['functions'] == ['submit', 'uploadFile']
+        assert path['sites'][0]['callback']['registration_awaited']
+        assert path['async_steps'] == [dict(site_index=0, awaited=False, caller_async=True, callee_async=True)]
+        assert lookup()['test_search'][key] == full
+        engine.index.refresh()
+        engine.guard.baseline_fingerprint = engine.index.index_fingerprint()
+        assert lookup(mode='indexed')['test_search'][key] == full
+        assert key not in lookup(max_related=0)['test_search']
+        assert key not in lookup(include_tests=False, response_detail='full')['test_evidence']
+    finally:
+        engine.close()
+
+
+def test_js06_callbacks_reuse_scan_and_distinguish_both_then_handlers(js, monkeypatch):
+    from myagent_mcp import javascript_callers
+
+    scan, files = javascript_callers._scan_references, []
+
+    def counted(*args, **kwargs):
+        files.append(True)
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(javascript_callers, '_scan_references', counted)
+    paths = _chains(js, """function uploadFile(a) {}
+function check(x) { uploadFile(x) }
+function submit() { verify().then(check, err => check(err)) }""")['callback_paths']
+    assert len(files) == 1
+    assert [p['sites'][0]['callback']['trigger'] for p in paths] == ['fulfilled', 'rejected']
+    assert [p['functions'] for p in paths] == [
+        ['submit', 'check', 'uploadFile'], ['submit', '<anonymous>', 'check', 'uploadFile']]

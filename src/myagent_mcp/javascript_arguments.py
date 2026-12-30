@@ -14,6 +14,10 @@ _LIMIT = 12
 _UNKNOWN = {'status': 'unknown'}
 _LITERALS = {'true': True, 'false': False, 'null': None}
 _WRAPPERS = {'parenthesized_expression', 'as_expression', 'satisfies_expression', 'non_null_expression'}
+_CALLBACK_SOURCES = {
+    'fulfilled': ('fulfilled_value',), 'rejected': ('rejection_reason',),
+    'per_element': ('element', 'index', 'collection'),
+}
 
 
 def _text(node):
@@ -149,7 +153,12 @@ class _Flow:
     def _binding(self, node, root):
         uses, groups = self._references(self.file, node.text)
         decl = uses.get(node)
-        if not decl or (self.owner and decl.start_byte < self.owner.start_byte):
+        if not decl:
+            return None
+        if self.owner and decl.start_byte < self.owner.start_byte:
+            # A closure can run after registration, so even later writes matter.
+            if decl in self.inputs and not any(write for _, _, write in groups[decl]):
+                return decl
             return None
         value = self.inputs.get(decl, {})
         init = decl.parent.child_by_field_name('value') if decl.parent.type == 'variable_declarator' else None
@@ -158,6 +167,10 @@ class _Flow:
             if ref == node:
                 continue
             if owner != self.owner:
+                # A handler created inside the registration cannot alter its preceding guard.
+                if (self.cutoff <= self.call.start_byte and self.call.start_byte <= ref.start_byte
+                        < self.call.end_byte and not self.in_loop):
+                    continue
                 return None
             if ref.start_byte >= self.cutoff and not self.in_loop:
                 continue
@@ -272,15 +285,34 @@ class _Flow:
         args = _items(arguments)
         rows, outputs = [], {}
         spread = False
+        callback = site.get('callback')
+        sources = ()
+        if callback:
+            # The handler and registration options are not the handler's arguments.
+            if callback['kind'] == 'timer':
+                spread = any(a.type == 'spread_element' for a in args[:2])
+                args = args[2:]
+                self.in_loop = True  # Do not trust a shared object changed after scheduling.
+            else:
+                sources = _CALLBACK_SOURCES.get(callback['trigger'], ())
+                args = []
+            # Only forward unchanged primitive captures into a nested lexical callback.
+            if (certain and destination == self.file and self.owner
+                    and self.owner.start_byte < fn.start_byte < self.owner.end_byte
+                    and not self.scans[self.file][0].get(b'arguments')):
+                outputs.update((decl, value) for decl, value in inputs.items() if 'value' in value)
         for i, (decl, default) in enumerate(slots):
             arg = args[i] if i < len(args) else None
             spread |= arg is not None and arg.type == 'spread_element'
             row = {'position': i+1, 'parameter': _text(decl), 'expression': _text(arg) if not spread else None}
+            if callback:
+                row['source'] = ('timer_argument' if arg and not spread else
+                                 sources[i] if i < len(sources) else 'unknown')
             value = _UNKNOWN
             if certain and decl and not spread:
                 if arg:
                     value = self._read(arg, arguments)
-                elif default:
+                elif default and not callback:
                     row['default_expression'] = _text(default)
                     # Never resolve a callee default against a caller's scope or byte positions.
                     if default.type in ('number', 'string', 'true', 'false', 'null', 'unary_expression'):
@@ -302,7 +334,7 @@ class _Flow:
                 raise TimeoutError
             # Paths with a shared suffix also share site dictionaries until this point.
             site = path['sites'][index] = path['sites'][index].copy()
-            rows, inputs, limited = self._hop(step, inputs, path['resolution'] == 'lexical', site)
+            rows, inputs, limited = self._hop(step, inputs, path['stop_reason'] != 'candidate', site)
             flow.append({'caller': path['functions'][index], 'callee': path['functions'][index+1],
                          'arguments': rows})
             if limited:
@@ -310,6 +342,9 @@ class _Flow:
         if any(hop['arguments'] for hop in flow):
             path['parameter_flow'] = flow
         matches = {s['branch_match'] for s in path['sites'] if 'branch_match' in s}
+        if any('callback' in s for s in path['sites']):
+            # A reachable registration does not prove the handler will run.
+            matches.add('unknown')
         if matches:
             path['branch_match'] = ('excluded' if 'excluded' in matches else
                                     'unknown' if 'unknown' in matches else 'matched')

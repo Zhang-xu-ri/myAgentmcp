@@ -227,7 +227,7 @@ class ImportCallers:
                 else:
                     if file not in self.scans:
                         self.scans[file] = js._scan_references(self.roots[file], self.deadline)
-                    direct, status = js._direct_calls(self.scans[file], ref.text, None, self.deadline, exact=ref)
+                    direct, status = js._chain_calls(self.scans[file], ref.text, None, self.deadline, exact=ref)
                     if not direct:
                         self.reasons.add('time_budget' if time.monotonic() >= self.deadline else status)
                         continue
@@ -239,6 +239,8 @@ class ImportCallers:
                         details['reexports'] = via
                     for call, owner in direct[2]:
                         yield file, call, owner, resolution, details
+                    for call, owner, callback in direct[3]:
+                        yield file, call, owner, resolution, {**details, 'callback': callback}
                     forwarded = _exports(stmt, ref.text)
 
                 for public, export_line in forwarded.items():
