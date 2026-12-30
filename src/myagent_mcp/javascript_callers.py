@@ -5,6 +5,7 @@ Explicit relative imports are navigation, not proof of runtime dispatch.
 from __future__ import annotations
 
 import time
+from itertools import chain, islice
 
 from .javascript_flow import CALLABLES
 
@@ -271,6 +272,8 @@ def _binding_scope(ref, scopes):
 
 def _target(ref, scope, candidate, exact=None):
     decl = ref.parent
+    if ref == exact and decl.type in ('import_specifier', 'import_clause'):
+        return decl, ref
     if decl.type in _FUNCTIONS:
         fn = statement = decl
     elif decl.type == 'variable_declarator':
@@ -416,7 +419,6 @@ def _imported_sites(packet, path, wanted, runtime, deadline):
 
 def grouped_inbound(packet, rows, name, parameter, runtime, deadline, groups):
     """Separate homonyms by declaration file. Never bind across the groups."""
-    from itertools import islice
     sites = []
     for row in rows:
         file = row['file_path']
@@ -518,53 +520,104 @@ def _chain_caller(owner):
     return name, 'unbound_function'
 
 
-def _caller_chains(scan, path, name, direct, resolution, deadline, max_depth, max_paths):
-    """Share direct lookups across paths, but detect cycles only on the active path."""
-    target = direct[1]
-    cache = {target: (direct, resolution)}
-    paths = []
-    result = {'file_path': path, 'paths': paths, 'max_depth': max_depth, 'truncated': False,
-              'navigation_only': True, 'identity_unverified': True}
+def _anonymous_default(owner):
+    """A directly exported function has an importable identity even without a local name."""
+    value = owner
+    while value.parent.type == 'parenthesized_expression':
+        value = value.parent
+    stmt = value.parent
+    if (stmt.type == 'export_statement' and stmt.parent.type == 'program'
+            and stmt.child_by_field_name('value') == value and any(c.type == 'default' for c in stmt.children)):
+        return stmt
 
-    def visit(fn, ancestors, names, sites, stop=None):
-        if len(paths) >= max_paths or time.monotonic() >= deadline:
-            result['truncated'] = True
+
+def _caller_chains(scan, path, name, target, cache, deadline, max_depth, max_paths, *, imports=None):
+    """Share exact lookups across paths, but detect cycles only on the active path."""
+    paths, imported = [], {}
+    reasons = imports.reasons if imports else set()
+    remaining = 256
+
+    def visit(file, fn, ancestors, names, sites, stop=None):
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0:
+            reasons.add('visit_limit')
             return False
+        if time.monotonic() >= deadline:
+            reasons.add('time_budget')
+            return False
+        key = (file, fn)
+        remote = ()
         if not stop:
-            if fn not in cache:
-                cache[fn] = _direct_calls(scan, names[0].encode('utf8'), None, deadline, exact=fn)
-            local, binding = cache[fn]
+            if key not in cache:
+                refs = imports.scans[file] if imports else scan
+                cache[key] = _direct_calls(refs, names[0].encode('utf8'), None, deadline, exact=fn)
+            local, binding = cache[key]
+            if imports and local:
+                if key not in imported:
+                    edges = imports.callers(file, local[0], names[0].encode('utf8'))
+                    imported[key] = list(islice(edges, max_paths+1))
+                remote = imported[key]
             if not local:
                 stop = binding
-            elif not local[2]:
-                stop = 'no_local_caller'
+            elif not local[2] and not remote:
+                stop = 'no_caller_found' if imports else 'no_local_caller'
             elif len(sites) >= max_depth:
                 stop = 'depth_limit'
         if stop:
-            result['truncated'] |= stop in ('depth_limit', 'time_or_node_budget')
+            if imports and not any('import_line' in s for s in sites):
+                if stop == 'time_or_node_budget' or (remote and stop == 'depth_limit'):
+                    reasons.add(stop)
+                return True
+            if len(paths) >= max_paths:
+                reasons.add('path_limit')
+                return False
+            if stop in ('depth_limit', 'time_or_node_budget'):
+                reasons.add(stop)
             paths.append({'functions': names, 'sites': sites, 'stop_reason': stop,
                           'resolution': 'candidate' if stop == 'candidate' else 'lexical'})
             return stop != 'time_or_node_budget'
 
-        ancestors = (*ancestors, fn)
-        for call, owner in local[2]:
+        ancestors = (*ancestors, key)
+        nearby = ((file, call, owner, binding, {}) for call, owner in local[2])
+        for source, call, owner, edge, evidence in chain(remote, nearby):
             caller, reason = _chain_caller(owner)
             site = {'line': call.start_point.row+1, 'column': call.start_point.column}
-            if binding == 'candidate':
+            labels = names
+            if imports:
+                site.update(file_path=source, **evidence)
+                if reason == 'anonymous_callback' and (stmt := _anonymous_default(owner)):
+                    # Only the export can be referenced. Never look up a bare name in this file.
+                    cache[(source, owner)] = ((stmt, owner, ()), 'lexical')
+                    caller, reason = '<default>', None
+                if names[0] == '<default>' and evidence:
+                    labels = [evidence['local_name'], *names[1:]]
+            if binding == 'candidate' or edge == 'candidate':
                 reason = 'candidate'
-            elif owner in ancestors:
+            elif (source, owner) in ancestors:
                 reason = 'cycle'
-            if not visit(owner, ancestors, [caller, *names], [site, *sites], reason):
+            if not visit(source, owner, ancestors, [caller, *labels], [site, *sites], reason):
                 return False
         return True
 
-    visit(target, (), [name], [])
-    return result
+    visit(path, target, (), [name], [])
+    if time.monotonic() >= deadline:
+        reasons.add('time_budget')
+    return {'file_path': path, 'paths': paths, 'max_depth': max_depth,
+            'truncated': bool(reasons), 'truncated_reasons': sorted(reasons),
+            'files_scanned': imports.files_scanned if imports else 1,
+            'files_skipped': imports.files_skipped if imports else 0,
+            'navigation_only': True, 'identity_unverified': True}
 
 
 def javascript_same_file_callers(source: str, path: str, target: dict, *, runtime, deadline: float, trees=None,
-                                 max_depth=1, max_paths=6):
-    """Immediate callers and optional outermost-first paths. Columns are zero-based UTF-8 byte offsets."""
+                                 max_depth=1, max_paths=6, packet=None):
+    """Immediate callers and outermost-first paths. A source packet enables separate import paths.
+
+    Columns are zero-based UTF-8 byte offsets.
+    """
+    if trees is None and packet is not None:
+        trees = packet.js_binding_trees
     root, status = _source_tree(source, path, runtime, deadline, trees)
     if not root or not target or not target.get('name'):
         return {'callers': [], 'status': status if not root else 'target_not_found'}
@@ -596,7 +649,16 @@ def javascript_same_file_callers(source: str, path: str, target: dict, *, runtim
         if len(callers) >= 6:
             break
     result = {'callers': list(callers.values()), 'status': 'bounded'}
-    if trace and calls:
-        result['chains'] = _caller_chains(scan, path, target['name'], direct, resolution, deadline,
-                                           min(max_depth, 8), min(max_paths, 8))
+    if trace:
+        cache = {(path, fn): (direct, resolution)}
+        depth, limit = min(max_depth, 8), min(max_paths, 8)
+        if calls:
+            result['chains'] = _caller_chains(scan, path, target['name'], fn, cache, deadline, depth, limit)
+        if packet is not None:
+            from .javascript_import_callers import ImportCallers
+            cutoff = min(deadline, time.monotonic() + 0.25)
+            imports = ImportCallers(packet, runtime, cutoff, path, scan)
+            cross = _caller_chains(scan, path, target['name'], fn, cache, cutoff, depth, limit, imports=imports)
+            if cross['paths'] or cross['truncated']:
+                result['cross_file_chains'] = cross
     return result

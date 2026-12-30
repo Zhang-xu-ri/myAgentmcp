@@ -1214,6 +1214,7 @@ def _context_tests(engine, packet, path, digest, target, declarations, *, deadli
     python_callers = []
     javascript_callers = []
     javascript_chains = None
+    javascript_cross_file_chains = None
     if target and path.endswith('.go') and not target.get('receiver_type'):
         from .go_calls import go_same_file_callers
         caller_result = go_same_file_callers(packet, path, target, deadline=test_deadline)
@@ -1229,9 +1230,10 @@ def _context_tests(engine, packet, path, digest, target, declarations, *, deadli
         from .javascript_callers import javascript_same_file_callers
         caller_result = javascript_same_file_callers(
             packet.texts[path], path, target, runtime=engine.index.tree_sitter,
-            deadline=test_deadline, trees=packet.js_binding_trees, max_depth=4, max_paths=max_related)
+            deadline=test_deadline, max_depth=4, max_paths=max_related, packet=packet)
         javascript_callers = caller_result.get('callers', [])
         javascript_chains = caller_result.get('chains')
+        javascript_cross_file_chains = caller_result.get('cross_file_chains')
         names = list(dict.fromkeys([*names, *(row['name'] for row in javascript_callers)]))[:6]
     from .javascript_tests import EXTENSIONS
     js_site = completion_site if Path(path).suffix in EXTENSIONS else None
@@ -1255,6 +1257,8 @@ def _context_tests(engine, packet, path, digest, target, declarations, *, deadli
         result['javascript_same_file_callers_scope'] = 'Lexical same-file call spellings; imports, aliases, member bindings, dynamic dispatch and test execution are unverified.'
     if javascript_chains:
         result['javascript_same_file_chains'] = javascript_chains
+    if javascript_cross_file_chains:
+        result['javascript_cross_file_chains'] = javascript_cross_file_chains
     return result
 
 
@@ -1583,6 +1587,7 @@ def build_code_context(engine, path: str, *, line: int, symbol: str | None,
     """Project declaration/callee/caller source with explicitly scoped freshness."""
     deadline = guard['_preview_deadline']
     packet = SourcePacket(engine.workspace, max_chars=max_chars)
+    packet.resolve_path_aliases = bool(max_related)
     digest, lines = _read_context_target(packet, path, expected_source_sha256)
     if not lines or line > len(lines):
         raise ValueError('line must point to an existing source line')

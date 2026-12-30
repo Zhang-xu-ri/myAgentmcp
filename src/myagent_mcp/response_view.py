@@ -166,7 +166,8 @@ def _test_search_view(data):
         return {}
     return {'test_search': {key: evidence[key] for key in
         ('stopped_reason', 'search_performed', 'exhaustive', 'executed', 'next_tests', 'next_parameters',
-         'parameter_declarations_omitted', 'javascript_same_file_chains', 'scope', 'next') if key in evidence}}
+         'parameter_declarations_omitted', 'javascript_same_file_chains', 'javascript_cross_file_chains',
+         'scope', 'next') if key in evidence}}
 
 
 def add_python_module_context(workspace, evidence, max_chars):

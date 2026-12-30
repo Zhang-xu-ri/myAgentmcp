@@ -383,6 +383,7 @@ function retry() { check() }"""
     assert depth['paths'][1]['stop_reason'] == 'no_local_caller'
     limited = _chains(js, source, max_paths=1)
     assert limited['truncated'] and len(limited['paths']) == 1
+    assert limited['truncated_reasons'] == ['path_limit']
     assert not _chains(js, source, max_paths=2, max_depth=3)['truncated']
 
 
@@ -414,3 +415,403 @@ function submit() { check() }
         assert 'check' not in isolated['query_names']
     finally:
         engine.close()
+
+
+def _cross_context(js, files, *, path='api.ts', **options):
+    from myagent_mcp.services import code_context
+
+    for name, content in files.items():
+        file = js.workspace.root / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(content, encoding='utf8')
+    result = code_context(js, path, symbol='uploadFile', mode='source', **options)
+    assert not result['error']
+    return result['data']['test_evidence']
+
+
+def test_imported_chains_follow_aliases_and_default_exports_across_directories(js):
+    evidence = _cross_context(js, {
+        'api.ts': 'export const uploadFile = (file: string) => file',
+        'services/check.ts': """import { uploadFile as send } from '../api.js'
+export default function check(file: string) { return send(file) }
+function mock(send) { send(fake) }""",
+        'pages/form.js': """import validate from '../services/check'
+const submit = file => validate(file)
+function click() { submit(row) }""",
+    })
+    assert 'javascript_same_file_callers' not in evidence and 'javascript_same_file_chains' not in evidence
+    [chain] = evidence['javascript_cross_file_chains']['paths']
+    assert chain['functions'] == ['click', 'submit', 'check', 'uploadFile']
+    assert [(s['file_path'], s['line']) for s in chain['sites']] == [
+        ('pages/form.js', 3), ('pages/form.js', 2), ('services/check.ts', 2)]
+    assert [(s['local_name'], s['export_name'], s['import_line']) for s in chain['sites'][1:]] == [
+        ('validate', 'default', 1), ('send', 'uploadFile', 1)]
+
+
+def test_cross_file_lookup_can_start_with_local_call_and_end_at_a_member(js):
+    evidence = _cross_context(js, {
+        'api.ts': """function uploadFile() {}
+const check = () => uploadFile()
+export {check as validate}""",
+        'form.js': """import {validate as check} from './api'
+class Uploader { submit = () => check() }
+function submit() {}
+function unrelated() { submit() }""",
+    })
+    [local] = evidence['javascript_same_file_chains']['paths']
+    [chain] = evidence['javascript_cross_file_chains']['paths']
+    assert local['functions'] == ['check', 'uploadFile']
+    assert chain['functions'] == ['submit', 'check', 'uploadFile']
+    assert chain['stop_reason'] == 'member'
+    assert chain['sites'][0]['export_line'] == 3
+
+
+def test_cross_file_calls_require_matching_value_import_and_exact_scope(js):
+    evidence = _cross_context(js, {
+        'api.ts': 'export function uploadFile() {}',
+        'other.ts': 'export function uploadFile() {}',
+        'wrong.ts': "import {uploadFile} from './other'; function wrong() { uploadFile() }",
+        'types.ts': "import type {uploadFile} from './api'; function wrong() { uploadFile() }",
+        'bad.ts': "import {type uploadFile} from './api'; function wrong() { uploadFile() }",
+        'good.ts': """import {uploadFile} from './api'
+function submit() { uploadFile() }
+function mock(uploadFile) { uploadFile() }
+function fake() { const uploadFile = other; uploadFile() }
+function wrong() { obj.uploadFile() }""",
+    })
+    [chain] = evidence['javascript_cross_file_chains']['paths']
+    assert chain['functions'] == ['submit', 'uploadFile']
+    assert chain['sites'][0]['file_path'] == 'good.ts'
+
+
+def test_cross_file_cycles_leave_other_entries_reachable(js):
+    evidence = _cross_context(js, {
+        'api.ts': "import {check} from './service'; export function uploadFile() { check() }",
+        'service.ts': "import {uploadFile} from './api'; export function check() { uploadFile() }",
+        'page.ts': "import {check} from './service'; function click() { check() }",
+    })
+    paths = evidence['javascript_cross_file_chains']['paths']
+    assert {(tuple(p['functions']), p['stop_reason']) for p in paths} == {
+        (('uploadFile', 'check', 'uploadFile'), 'cycle'),
+        (('click', 'check', 'uploadFile'), 'no_caller_found')}
+
+
+def test_ambiguous_modules_and_unexported_functions_are_not_linked(js):
+    evidence = _cross_context(js, {
+        'api.ts': 'export function uploadFile() {}',
+        'api.js': 'export function uploadFile() {}',
+        'page.ts': "import {uploadFile} from './api'; function click() { uploadFile() }",
+    })
+    assert 'javascript_cross_file_chains' not in evidence
+    evidence = _cross_context(js, {
+        'api.ts': 'function uploadFile() {}',
+        'page.ts': "import {uploadFile} from './api.ts'; function click() { uploadFile() }",
+    })
+    assert 'javascript_cross_file_chains' not in evidence
+
+
+def test_cross_file_limits_and_module_reuse(js, monkeypatch):
+    from myagent_mcp import javascript_callers
+    scans = []
+    original = javascript_callers._scan_references
+
+    def count(root, *args, **kwargs):
+        scans.append(root.text)
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(javascript_callers, '_scan_references', count)
+    files = {
+        'api.ts': 'function uploadFile() {}\nexport default uploadFile',
+        'page.ts': """import send from './api'
+function a() { send() }
+function b() { send() }
+function click() { a(); b() }""",
+    }
+    evidence = _cross_context(js, files)
+    assert len(scans) == len(set(scans)) == 2
+    chains = evidence['javascript_cross_file_chains']
+    assert len(chains['paths']) == 2 and not chains['truncated']
+    limited = _cross_context(js, files, max_related=1)['javascript_cross_file_chains']
+    assert limited['truncated'] and len(limited['paths']) == 1
+    assert limited['truncated_reasons'] == ['path_limit']
+    assert 'javascript_cross_file_chains' not in _cross_context(js, files, max_related=0)
+    assert 'javascript_cross_file_chains' not in _cross_context(js, files, include_tests=False)
+
+
+def test_index_and_configured_imports_reach_compact_and_full_views(js, tmp_path):
+    import asyncio
+    from myagent_mcp.server import create_server
+
+    files = {
+        'tsconfig.json': '{"compilerOptions":{"paths":{"@/*":["src/*"]}}}',
+        'src/api/index.ts': 'export function uploadFile() {}',
+        'src/api/service.ts': "import {uploadFile} from './'; export const check = () => uploadFile()",
+        'src/page.ts': "import {check} from '@/api/service'; function submit() { check() }",
+    }
+    for path, text in files.items():
+        file = tmp_path / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text, encoding='utf8')
+    server, engine = create_server(str(tmp_path), auto_index=False)
+    try:
+        def read(**options):
+            params = {'path': 'src/api/index.ts', 'symbol': 'uploadFile', **options}
+            _, reply = asyncio.run(server.call_tool('code_context', params))
+            assert not reply['error']
+            return reply['data']
+
+        full = read(response_detail='full')['test_evidence']['javascript_cross_file_chains']
+        assert [p['functions'] for p in full['paths']] == [['submit', 'check', 'uploadFile']]
+        assert read()['test_search']['javascript_cross_file_chains'] == full
+        engine.index.refresh()
+        engine.guard.baseline_fingerprint = engine.index.index_fingerprint()
+        for mode in ('source', 'auto', 'indexed'):
+            result = read(mode=mode, response_detail='full')
+            assert result['context_mode'] == ('source' if mode == 'source' else 'indexed')
+            assert result['test_evidence']['javascript_cross_file_chains'] == full
+        assert read()['test_search']['javascript_cross_file_chains'] == full
+        assert 'javascript_cross_file_chains' not in read(max_related=0)['test_search']
+    finally:
+        engine.close()
+
+
+def test_depth_limit_before_first_import_is_reported(js):
+    evidence = _cross_context(js, {
+        'api.ts': """function uploadFile() {}
+function a() { uploadFile() }
+function b() { a() }
+function c() { b() }
+export function d() { c() }""",
+        'page.ts': "import {d} from './api'; function click() { d() }",
+    })
+    assert not evidence['javascript_same_file_chains']['truncated']
+    cross = evidence['javascript_cross_file_chains']
+    assert cross['truncated'] and not cross['paths']
+    assert cross['truncated_reasons'] == ['depth_limit']
+
+
+def test_cross_file_screening_shares_file_budget_between_directories(js, monkeypatch):
+    from myagent_mcp import javascript_import_callers as imports
+
+    paths, screen = imports._paths, imports._screen_text
+
+    def entries(*args):
+        for index in range(160):
+            yield f'other/helper{index}.ts', 12
+        yield from paths(*args)
+
+    def read(workspace, entry):
+        return 'const x = 1;' if entry[0].startswith('other/') else screen(workspace, entry)
+
+    monkeypatch.setattr(imports, '_paths', entries)
+    monkeypatch.setattr(imports, '_screen_text', read)
+    evidence = _cross_context(js, {
+        'api.ts': 'export function uploadFile() {}',
+        'pages/page.ts': "import {uploadFile as send} from '../api'; function click() { send() }",
+    })
+    cross = evidence['javascript_cross_file_chains']
+    assert cross['truncated']
+    assert cross['truncated_reasons'] == ['file_budget']
+    assert (cross['files_scanned'], cross['files_skipped']) == (128, 34)
+    assert [p['functions'] for p in cross['paths']] == [['click', 'uploadFile']]
+
+
+@pytest.mark.parametrize('decl', ['file => uploadFile(file)', 'function(file) { return uploadFile(file) }',
+                                  '(async file => uploadFile(file))'])
+def test_anonymous_default_export_uses_the_import_binding(js, decl):
+    evidence = _cross_context(js, {
+        'api.ts': 'export function uploadFile(file) {}',
+        'service.ts': "import {uploadFile} from './api'\nexport default " + decl,
+        'a.ts': "import validate from './service'; function submit() { validate(row) }",
+        'b.ts': "import {default as send} from './service'; function retry() { send(row) }",
+    })
+    chains = evidence['javascript_cross_file_chains']['paths']
+    assert [p['functions'] for p in chains] == [
+        ['submit', 'validate', 'uploadFile'], ['retry', 'send', 'uploadFile']]
+    assert [(p['sites'][0]['local_name'], p['sites'][0]['export_line']) for p in chains] == [
+        ('validate', 2), ('send', 2)]
+
+
+def test_anonymous_callback_inside_default_export_stays_a_boundary(js):
+    evidence = _cross_context(js, {
+        'api.ts': 'export function uploadFile(file) {}',
+        'service.ts': "import {uploadFile} from './api'\nexport default xs => xs.map(x => uploadFile(x))",
+        'page.ts': "import check from './service'; function submit() { check(rows) }",
+    })
+    [chain] = evidence['javascript_cross_file_chains']['paths']
+    assert chain['functions'] == ['<anonymous>', 'uploadFile']
+    assert chain['stop_reason'] == 'anonymous_callback'
+
+
+@pytest.mark.parametrize('folder, module', [('src', '.'), ('src/pages', '..')])
+def test_directory_shorthand_for_index_exports(js, folder, module):
+    evidence = _cross_context(js, {
+        'src/index.ts': 'export function uploadFile() {}',
+        f'{folder}/page.ts': "import {uploadFile} from '" + module + "'; function click() { uploadFile() }",
+    }, path='src/index.ts')
+    [chain] = evidence['javascript_cross_file_chains']['paths']
+    assert chain['functions'] == ['click', 'uploadFile']
+
+
+def test_unrelated_packages_do_not_consume_alias_scopes(js, monkeypatch):
+    from myagent_mcp import javascript_import_callers as imports
+    lookups = []
+    resolve = imports.source_aliases
+
+    def counted(packet, path, deadline):
+        lookups.append(path)
+        return resolve(packet, path, deadline)
+
+    monkeypatch.setattr(imports, 'source_aliases', counted)
+    files = {
+        'tsconfig.json': '{"compilerOptions":{"paths":{"@/*":["src/*"]}}}',
+        'src/api.ts': 'export function uploadFile() {}',
+        'src/pages/z.ts': "import {uploadFile} from '@/api'; function click() { uploadFile() }",
+        'src/pages/y.ts': "import {uploadFile as send} from '@/api'; function save() { send() }",
+        'src/other/tsconfig.json': '{"compilerOptions":{"paths":{"@/*":["./*"]}}}',
+        'src/other/api.ts': 'export function uploadFile() {}',
+        'src/other/page.ts': "import {uploadFile} from '@/api'; function wrong() { uploadFile() }",
+    }
+    files.update({f'src/pages/a{i}.ts': "import {ref} from '@vue/reactivity'" for i in range(12)})
+    evidence = _cross_context(js, files, path='src/api.ts')
+    cross = evidence['javascript_cross_file_chains']
+    assert not cross['truncated']
+    assert {p['functions'][0] for p in cross['paths']} == {'save', 'click'}
+    assert len(lookups) == 2 and not any('/pages/a' in f for f in lookups)
+
+
+@pytest.mark.parametrize('bridge', [
+    "export { uploadFile as send } from './upload'",
+    "import { uploadFile as local } from './upload'\nexport { local as send }",
+])
+def test_named_reexports_are_evidence_not_functions(js, bridge):
+    evidence = _cross_context(js, {
+        'src/api/upload.ts': 'export function uploadFile() {}',
+        'src/api/index.ts': bridge,
+        'src/page.ts': """import {send as save} from './api'
+function submit() { save() }
+function mock(save) { save() }""",
+    }, path='src/api/upload.ts')
+    cross = evidence['javascript_cross_file_chains']
+    assert not cross['truncated'] and cross['truncated_reasons'] == []
+    assert (cross['files_scanned'], cross['files_skipped']) == (3, 0)
+    [path] = cross['paths']
+    assert path['functions'] == ['submit', 'uploadFile']
+    [site] = path['sites']
+    assert (site['file_path'], site['local_name'], site['line']) == ('src/page.ts', 'save', 2)
+    [step] = site['reexports']
+    assert (step['file_path'], step['line']) == ('src/api/index.ts', len(bridge.splitlines()))
+    assert (step['source_name'], step['export_name']) == ('uploadFile', 'send')
+    if bridge.startswith('import'):
+        assert (step['import_line'], step['local_name']) == (1, 'local')
+
+
+def test_multiple_reexports_and_real_calls_share_the_same_depth_budget(js):
+    files = {
+        'api.ts': 'export default function uploadFile() {}',
+        'first.ts': "export { default as send } from './api'",
+        'second.js': "import { send as save } from './first'; export default save",
+        'third.ts': "export {default as post} from './second'",
+        'page.js': """import {post} from './third'
+function check() { post() }
+function submit() { check() }
+function click() { submit() }
+function start() { click() }""",
+    }
+    cross = _cross_context(js, files)['javascript_cross_file_chains']
+    [path] = cross['paths']
+    assert not cross['truncated'] and path['functions'] == ['start', 'click', 'submit', 'check', 'uploadFile']
+    assert [step['file_path'] for step in path['sites'][-1]['reexports']] == ['third.ts', 'second.js', 'first.ts']
+
+
+def test_reexport_cycle_and_distinct_public_names(js):
+    cross = _cross_context(js, {
+        'api.ts': 'export function uploadFile() {}',
+        'a.ts': "export {uploadFile as send} from './api'; export {back} from './b'",
+        'b.ts': "export {send as back, back as retry} from './a'",
+        'page.ts': "import {retry} from './b'; function submit(){retry()}",
+    })['javascript_cross_file_chains']
+    [path] = cross['paths']
+    assert path['functions'] == ['submit', 'uploadFile'] and not cross['truncated']
+    assert [step['export_name'] for step in path['sites'][0]['reexports']] == ['retry', 'back', 'back', 'send']
+
+
+@pytest.mark.parametrize('bridge', [
+    "export * from './api'",
+    "export type {uploadFile} from './api'",
+    "export {type uploadFile} from './api'",
+    "import {uploadFile} from './api'; export type {uploadFile}",
+    "import {uploadFile as save} from './api'; export {uploadFile} from './other'",
+])
+def test_unrelated_reexports_are_not_callers(js, bridge):
+    evidence = _cross_context(js, {
+        'api.ts': 'export function uploadFile() {}',
+        'other.ts': 'export function uploadFile() {}',
+        'index.ts': bridge,
+        'page.ts': "import {uploadFile} from './index'; function click(){uploadFile()}",
+    })
+    assert 'javascript_cross_file_chains' not in evidence
+
+
+def test_screening_diagnostics_keep_successful_calls(js):
+    cross = _cross_context(js, {
+        'api.ts': 'export function uploadFile() {}',
+        'bad.ts': "import {uploadFile} from './api'; function broken(",
+        'large.ts': ' ' * 256001,
+        'page.ts': "import {uploadFile} from './api'; function submit(){uploadFile()}",
+    })['javascript_cross_file_chains']
+    assert cross['truncated'] and set(cross['truncated_reasons']) == {'file_too_large', 'syntax_error'}
+    assert (cross['files_scanned'], cross['files_skipped']) == (3, 1)
+    assert [p['functions'] for p in cross['paths']] == [['submit', 'uploadFile']]
+
+
+def test_alias_budget_has_a_distinct_reason(js):
+    files = {'api.ts': 'export function uploadFile() {}'}
+    files.update({f'page{i}/index.ts': "import {uploadFile} from '@/api'" for i in range(9)})
+    cross = _cross_context(js, files)['javascript_cross_file_chains']
+    assert cross['truncated_reasons'] == ['alias_budget'] and cross['truncated']
+
+
+def test_conflicting_reexports_do_not_hide_valid_direct_callers(js):
+    cross = _cross_context(js, {
+        'api.ts': 'export function uploadFile() {}',
+        'other.ts': 'export function uploadFile() {}',
+        'index.ts': "export {uploadFile} from './api'; export {uploadFile} from './other'",
+        'page.ts': "import {uploadFile} from './index'; function wrong() { uploadFile() }",
+        'service.ts': "import {uploadFile} from './api'; function check() { uploadFile() }",
+    })['javascript_cross_file_chains']
+    assert [p['functions'] for p in cross['paths']] == [['check', 'uploadFile']]
+    assert cross['truncated'] and cross['truncated_reasons'] == ['ambiguous_export']
+
+
+@pytest.mark.parametrize('count, size, scanned, reasons', [
+    (13, 250000, 12, ['byte_budget']),
+    (1025, 12, 128, ['candidate_budget', 'file_budget']),
+])
+def test_diagnostics_count_only_known_skips(js, monkeypatch, count, size, scanned, reasons):
+    from myagent_mcp import javascript_import_callers as imports
+
+    def entries(*args):
+        for i in range(count):
+            yield f'helper{i}.ts', size
+
+    monkeypatch.setattr(imports, '_paths', entries)
+    monkeypatch.setattr(imports, '_screen_text', lambda workspace, entry: ' ' * entry[1])
+    cross = _cross_context(js, {'api.ts': 'export function uploadFile() {}'})['javascript_cross_file_chains']
+    assert cross['truncated'] and cross['truncated_reasons'] == reasons
+    assert (cross['files_scanned'], cross['files_skipped']) == (scanned, count-scanned)
+
+
+def test_expired_cross_file_scan_has_a_reason_without_inventing_file_counts(js, monkeypatch):
+    from myagent_mcp.javascript_import_callers import ImportCallers
+
+    original = ImportCallers._sources
+
+    def expired(lookup):
+        lookup.deadline = 0
+        return original(lookup)
+
+    monkeypatch.setattr(ImportCallers, '_sources', expired)
+    cross = _cross_context(js, {'api.ts': 'export function uploadFile() {}'})['javascript_cross_file_chains']
+    assert cross['truncated_reasons'] == ['time_budget'] and cross['truncated']
+    assert cross['files_scanned'] == cross['files_skipped'] == 0

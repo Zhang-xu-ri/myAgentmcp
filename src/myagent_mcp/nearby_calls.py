@@ -522,10 +522,28 @@ def javascript_import_sites(packet,path,candidate,content,target_name,default,ru
         pending.extend(reversed(node.named_children))
 
 
+def javascript_import_bindings(declaration):
+    """Yield the exported name and exact local identifier for value imports."""
+    if any(child.type == 'type' for child in declaration.children):
+        return
+    for clause in declaration.named_children:
+        if clause.type != 'import_clause':
+            continue
+        for group in clause.named_children:
+            if group.type == 'identifier':
+                yield b'default', group
+            elif group.type == 'named_imports':
+                for binding in group.named_children:
+                    original = binding.child_by_field_name('name')
+                    if (binding.type == 'import_specifier' and original
+                            and not any(child.type == 'type' for child in binding.children)):
+                        yield original.text, binding.child_by_field_name('alias') or original
+
+
 def javascript_import_names(packet,path,candidate,root,target_name,default,deadline):
     names = {}
     for declaration in root.named_children:
-        if declaration.type != 'import_statement' or any(child.type=='type' for child in declaration.children):
+        if declaration.type != 'import_statement':
             continue
         spec = declaration.child_by_field_name('source')
         if spec is None:
@@ -533,16 +551,7 @@ def javascript_import_names(packet,path,candidate,root,target_name,default,deadl
         module = spec.text[1:-1].decode('utf-8', 'replace')
         if not module.startswith(('./','../')) or not _matches_module(packet,path,candidate,module,deadline):
             continue
-        for clause in declaration.named_children:
-            if clause.type != 'import_clause':
-                continue
-            for group in clause.named_children:
-                if default and group.type == 'identifier':
-                    names[group.text] = declaration
-                for binding in group.named_children:
-                    original = binding.child_by_field_name('name')
-                    if (binding.type == 'import_specifier' and original and
-                            not any(child.type=='type' for child in binding.children) and
-                            original.text == (b'default' if default else target_name)):
-                        names[(binding.child_by_field_name('alias') or original).text] = declaration
+        for exported, local in javascript_import_bindings(declaration):
+            if exported == (b'default' if default else target_name):
+                names[local.text] = declaration
     return _unshadowed(root,names,deadline) if names else {}
