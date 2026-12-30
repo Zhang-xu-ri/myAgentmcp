@@ -137,6 +137,19 @@ def _value(node, resolve, depth=0, *, truth_only=False):
         return (left == right) == (operator.text == b"===")
 
 
+def match_conditions(tests, resolve):
+    """Evaluate necessary guards using a caller-specific source of static values."""
+    status = "matched"
+    for node, expected in tests:
+        result = _value(node, resolve, truth_only=isinstance(expected, bool))
+        if result is None:
+            status = "unknown"
+        elif expected == "nullish" or bool(result) != expected:
+            # Every known result here is a boolean or string, hence non-nullish.
+            return "excluded"
+    return status
+
+
 def match_arguments(plan, call, deadline, *, event=None):
     """Read only arguments that guard this route. Never execute JS or assume a missing field is false."""
     if not plan or not call or time.monotonic() >= deadline:
@@ -213,14 +226,7 @@ def match_arguments(plan, call, deadline, *, event=None):
             values[name] = value
         return value
 
-    status = "matched"
-    for node, expected in tests:
-        result = _value(node, resolve, truth_only=isinstance(expected, bool))
-        if result is None:
-            status = "unknown"
-        elif bool(result) != expected:
-            status = "excluded"
-            break
+    status = match_conditions(tests, resolve)
     if time.monotonic() >= deadline or not values:
         return BranchMatch("unknown", {})
     return BranchMatch(status, values, tuple(sorted(spans)), tuple(sorted(formal_spans)))

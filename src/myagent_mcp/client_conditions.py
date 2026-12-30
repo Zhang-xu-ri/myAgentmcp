@@ -1,4 +1,4 @@
-"""Local JS/TS conditions for one HTTP call. No cross-function or runtime inference."""
+"""Local JS/TS conditions shared by HTTP requests and function calls."""
 
 import time
 
@@ -53,8 +53,8 @@ def _optional_call(call):
     )
 
 
-def request_conditions(call, deadline):
-    """Collect necessary syntax guards in source order, up to the nearest function."""
+def call_conditions(call, deadline):
+    """Pair each guard with its exact node, stopping at the nearest function."""
     guards, spans = [], set()
     incomplete = _optional_call(call)
 
@@ -82,7 +82,7 @@ def request_conditions(call, deadline):
             line = exit_node.start_point.row + 1
             row.update(exit_line=line, exit_kind=exit_node.type.removesuffix("_statement"))
             spans.add((line, line))
-        guards.append(row)
+        guards.append((row, test))
 
     node = call
     remaining = 96
@@ -153,6 +153,11 @@ def request_conditions(call, deadline):
     else:
         status = "guarded" if guards else "no_guard_found"
     return tuple(reversed(guards)), tuple(sorted(spans)), status
+
+
+def request_conditions(call, deadline):
+    guards, spans, status = call_conditions(call, deadline)
+    return tuple(row for row, _ in guards), spans, status
 
 
 def attach_conditions(packet, path, request, site, deadline):

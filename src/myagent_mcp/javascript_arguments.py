@@ -1,8 +1,10 @@
-"""Static argument evidence on already resolved JS/TS call paths. No JS execution."""
+"""Static arguments and branch evidence on resolved JS/TS call paths. No JS execution."""
 import math
 import re
 import time
 
+from .client_arguments import _inactive_arms, match_conditions
+from .client_conditions import call_conditions
 from .client_parameters import _properties
 from .javascript_callers import _binding_scope, _function_scope
 from .javascript_parameters import _items, parameters
@@ -61,6 +63,21 @@ def _plain_read(node, root):
     return True
 
 
+def _guard_read(ref, controls):
+    """A plain test such as opts.flag must not invalidate a later send(opts)."""
+    node = ref
+    while node not in controls:
+        node = node.parent
+        if node.type in ('member_expression', 'parenthesized_expression'):
+            continue
+        if node.type not in ('binary_expression', 'unary_expression'):
+            return False
+        operator = node.child_by_field_name('operator')
+        if not operator or operator.text not in (b'!', b'&&', b'||', b'===', b'!=='):
+            return False
+    return True
+
+
 def _scalar_copy(ref, value):
     """Reading a known primitive field into a local cannot expose the containing object."""
     member = ref.parent
@@ -99,7 +116,7 @@ def _forward(outputs):
 class _Flow:
     def __init__(self, scans, deadline):
         self.scans, self.deadline = scans, deadline
-        self.bindings, self.signatures = {}, {}
+        self.bindings, self.signatures, self.guards = {}, {}, {}
 
     def _references(self, file, name):
         """Resolve a spelling once against the scopes recorded in the original scan."""
@@ -120,7 +137,11 @@ class _Flow:
                 scope = next((s for s in reversed(scopes) if s in declarations), None)
                 decl = declarations.get(scope)
                 if decl is not None and node != decl:
-                    groups.setdefault(decl, []).append((node, _function_scope(scopes), node in writes))
+                    owner = _function_scope(scopes)
+                    # Call sites use None for module scope, including module-level guards.
+                    if owner and owner.type == 'program':
+                        owner = None
+                    groups.setdefault(decl, []).append((node, owner, node in writes))
                     uses[node] = decl
             self.bindings[key] = uses, groups
         return self.bindings[key]
@@ -136,11 +157,14 @@ class _Flow:
         for ref, owner, write in groups[decl]:
             if ref == node:
                 continue
-            if self.owner and owner != self.owner:
+            if owner != self.owner:
                 return None
-            if ref.start_byte >= self.call.end_byte and not self.in_loop:
+            if ref.start_byte >= self.cutoff and not self.in_loop:
                 continue
-            if write or not (scalar or _plain_read(ref, root) or _scalar_copy(ref, value)):
+            if any(start <= ref.start_byte < end for start, end in self.inactive):
+                continue
+            if write or not (scalar or _plain_read(ref, root) or _scalar_copy(ref, value)
+                             or self.controls and _guard_read(ref, self.controls)):
                 return None
         return decl
 
@@ -192,16 +216,41 @@ class _Flow:
             return _UNKNOWN
         return {'status': 'known', 'value': value, 'origin': origin}
 
-    def _hop(self, step, inputs, certain):
+    def _branch(self, site, certain):
+        # Only the syntax is shared. Two callers can supply opposite switch values.
+        key = self.file, self.call
+        if key not in self.guards:
+            guards, _, status = call_conditions(self.call, self.deadline)
+            tests = [(node, row['expected']) for row, node in guards]
+            self.guards[key] = guards, status, tests, tuple(_inactive_arms(tests))
+        guards, status, tests, inactive = self.guards[key]
+        self.controls, self.inactive = set(), ()
+        if status == 'no_guard_found':
+            return
+        site.update(conditions=[row for row, _ in guards], condition_status=status, branch_match='unknown')
+        if status != 'guarded' or not certain:
+            return
+        self.controls, self.inactive = {node for node, _ in tests}, inactive
+        self.remaining = 96
+        values = {}
+
+        def resolve(ref):
+            # Later writes must not change a condition already tested.
+            self.cutoff = ref.end_byte
+            value = self._read(ref, ref).get('value')
+            if isinstance(value, (bool, str)):
+                values[ref.text.decode('utf8')] = value
+                return value
+
+        match = match_conditions(tests, resolve)
+        if self.remaining >= 0 and time.monotonic() < self.deadline:
+            site['branch_match'] = match
+            if values:
+                site['argument_values'] = values
+
+    def _hop(self, step, inputs, certain, site):
         self.file, self.owner, self.call, destination, fn = step
-        self.inputs, self.remaining = inputs, 96
-        if fn not in self.signatures:
-            self.signatures[fn] = _signature(fn)
-        slots = self.signatures[fn]
-        arguments = self.call.child_by_field_name('arguments')
-        if slots is None or len(slots) > _LIMIT or not arguments or arguments.named_child_count > 64:
-            return [], {}, True
-        args = _items(arguments)
+        self.inputs = inputs
         self.in_loop = False
         parent = self.call.parent
         while parent and parent != self.owner:
@@ -212,6 +261,15 @@ class _Flow:
         if self.owner and any(self.owner.start_byte <= ref.start_byte < self.call.end_byte
                               for ref, _ in self.scans[self.file][0].get(b'arguments', ())):
             self.inputs = {}
+        self._branch(site, certain)
+        self.remaining, self.cutoff = 96, self.call.end_byte
+        if fn not in self.signatures:
+            self.signatures[fn] = _signature(fn)
+        slots = self.signatures[fn]
+        arguments = self.call.child_by_field_name('arguments')
+        if slots is None or len(slots) > _LIMIT or not arguments or arguments.named_child_count > 64:
+            return [], {}, True
+        args = _items(arguments)
         rows, outputs = [], {}
         spread = False
         for i, (decl, default) in enumerate(slots):
@@ -242,13 +300,19 @@ class _Flow:
         for index, step in enumerate(steps):
             if time.monotonic() >= self.deadline:
                 raise TimeoutError
-            rows, inputs, limited = self._hop(step, inputs, path['resolution'] == 'lexical')
+            # Paths with a shared suffix also share site dictionaries until this point.
+            site = path['sites'][index] = path['sites'][index].copy()
+            rows, inputs, limited = self._hop(step, inputs, path['resolution'] == 'lexical', site)
             flow.append({'caller': path['functions'][index], 'callee': path['functions'][index+1],
                          'arguments': rows})
             if limited:
                 path['parameter_flow_truncated'] = True
         if any(hop['arguments'] for hop in flow):
             path['parameter_flow'] = flow
+        matches = {s['branch_match'] for s in path['sites'] if 'branch_match' in s}
+        if matches:
+            path['branch_match'] = ('excluded' if 'excluded' in matches else
+                                    'unknown' if 'unknown' in matches else 'matched')
 
 
 def attach_argument_flows(traces, scans, deadline):
@@ -259,3 +323,4 @@ def attach_argument_flows(traces, scans, deadline):
             flow.attach(path, steps)
         except TimeoutError:
             path['parameter_flow_truncated'] = True
+            path['branch_match'] = 'unknown'

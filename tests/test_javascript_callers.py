@@ -545,7 +545,7 @@ def test_index_and_configured_imports_reach_compact_and_full_views(js, tmp_path)
     files = {
         'tsconfig.json': '{"compilerOptions":{"paths":{"@/*":["src/*"]}}}',
         'src/api/index.ts': 'export function uploadFile(type: boolean, fileId: number) {}',
-        'src/api/service.ts': "import {uploadFile} from './'; export const check = (id, flag) => uploadFile(flag, id)",
+        'src/api/service.ts': "import {uploadFile} from './'; export const check = (id, flag) => flag && uploadFile(flag, id)",
         'src/page.ts': "import {check} from '@/api/service'; function submit() { check(100, true) }",
     }
     for path, text in files.items():
@@ -562,6 +562,8 @@ def test_index_and_configured_imports_reach_compact_and_full_views(js, tmp_path)
 
         full = read(response_detail='full')['test_evidence']['javascript_cross_file_chains']
         assert [p['functions'] for p in full['paths']] == [['submit', 'check', 'uploadFile']]
+        assert full['paths'][0]['branch_match'] == 'matched'
+        assert full['paths'][0]['sites'][-1]['argument_values'] == {'flag': True}
         rows = full['paths'][0]['parameter_flow'][-1]['arguments']
         assert [(row['parameter'], row['value']) for row in rows] == [('type', True), ('fileId', 100)]
         assert rows[1]['origin']['file_path'] == 'src/page.ts'
@@ -1049,3 +1051,179 @@ def test_parameter_flow_cross_file_timeout_retains_resolved_call(js, monkeypatch
     [path] = cross['paths']
     assert path['functions'] == ['submit', 'uploadFile'] and 'time_budget' in cross['truncated_reasons']
     assert _argument_rows(path)['id']['value'] == 12
+
+
+@pytest.mark.parametrize('file', ['api.js', 'api.ts'])
+def test_branch_matching_is_per_path_even_at_one_shared_call(js, file):
+    paths = _chains(js, """function uploadFile(data) {}
+function check(opts) {
+  if (opts.ordinary) return uploadFile(opts)
+}
+function submit() { check({ordinary: true}) }
+function retry() { check({ordinary: false}) }
+function dynamic() { check({ordinary: read()}) }""", path=file)['paths']
+    assert [p['branch_match'] for p in paths] == ['matched', 'excluded', 'unknown']
+    for path in paths:
+        site = path['sites'][-1]
+        assert site['condition_status'] == 'guarded' and site['branch_match'] == path['branch_match']
+        assert site['conditions'] == [dict(expression='opts.ordinary', expected=True, kind='if', line=3, column=6)]
+    assert paths[0]['sites'][-1]['argument_values'] == {'opts.ordinary': True}
+    assert paths[1]['sites'][-1]['argument_values'] == {'opts.ordinary': False}
+    assert _argument_rows(paths[0])['data']['fields']['ordinary']['value'] is True
+
+
+def test_branch_conditions_distinguish_calls_on_both_arms_and_early_exits(js):
+    paths = _chains(js, """function uploadFile(stage) {}
+function check(opts) {
+  if (!opts.enabled) throw Error()
+  if (opts.ordinary) return uploadFile('ordinary')
+  if (opts.phase === 'init') uploadFile('init')
+  else if (opts.phase === 'confirm') uploadFile('confirm')
+  else uploadFile('other')
+}
+function submit() { check({enabled: true, ordinary: false, phase: 'confirm'}) }""")['paths']
+    assert [p['branch_match'] for p in paths] == ['excluded', 'excluded', 'matched', 'excluded']
+    guards = paths[2]['sites'][-1]['conditions']
+    assert [(g['kind'], g['expected']) for g in guards] == [
+        ('early_exit', False), ('early_exit', False), ('else', False), ('if', True)]
+    assert [g['exit_kind'] for g in guards[:2]] == ['throw', 'return']
+
+
+@pytest.mark.parametrize('case,expected', [
+    ('flag ? uploadFile() : skip()', 'matched'),
+    ('flag ? skip() : uploadFile()', 'excluded'),
+    ('!flag || uploadFile()', 'matched'),
+    ('!flag && uploadFile()', 'excluded'),
+    ("if (flag && mode !== 'init') uploadFile()", 'matched'),
+    ("if (flag || mode === 'init') uploadFile()", 'matched'),
+    ("if (flag) { if (mode === 'init') uploadFile() }", 'excluded'),
+    ('if (flag) skip(); else uploadFile()', 'excluded'),
+    ('if (flag) return; uploadFile()', 'excluded'),
+    ('if (!flag) return; uploadFile()', 'matched'),
+    ('if (runtime()) uploadFile()', 'unknown'),
+])
+def test_branch_expressions_on_parameterless_target(js, case, expected):
+    [path] = _chains(js, f"""function uploadFile() {{}}
+function check(flag, mode = 'confirm') {{ {case} }}
+function submit() {{ check(true) }}""")['paths']
+    assert path['branch_match'] == expected
+    assert path['sites'][-1]['branch_match'] == expected
+
+
+def test_branch_matching_across_files_combines_every_guard(js):
+    chains = _cross_context(js, {
+        'api.ts': 'export function uploadFile() {}',
+        'check.ts': """import {uploadFile} from './api'
+export function check(p) { if (p.phase === 'confirm') uploadFile() }""",
+        'form.ts': """import {check as send} from './check'
+export const forward = (opts) => { if (opts.ordinary) send(opts) }""",
+        'page.ts': """import {forward} from './form'
+function submit() { forward({ordinary: true, phase: 'confirm'}) }
+function retry() { forward({ordinary: false, phase: 'confirm'}) }
+function other() { forward({ordinary: true, phase: 'init'}) }""",
+    })['javascript_cross_file_chains']
+    paths = {p['functions'][0]: p for p in chains['paths']}
+    assert {k: p['branch_match'] for k, p in paths.items()} == {
+        'submit': 'matched', 'retry': 'excluded', 'other': 'excluded'}
+    assert paths['submit']['sites'][-1]['argument_values'] == {'p.phase': 'confirm'}
+    assert paths['retry']['sites'][1]['branch_match'] == 'excluded'
+    assert paths['other']['sites'][-1]['file_path'] == 'check.ts'
+
+
+@pytest.mark.parametrize('body,argument', [
+    ('opts.flag = false; if (opts.flag) uploadFile()', '{flag: true}'),
+    ('adjust(opts); if (opts.flag) uploadFile()', '{flag: false}'),
+    ('if (opts.flag) uploadFile()', '{get flag() { return true }}'),
+    ('if (opts.flag) uploadFile()', '{}'),
+    ('if (opts === true) uploadFile()', '1'),
+    ('if (opts) uploadFile()', 'read()'),
+    ('if (opts) uploadFile()', '...args'),
+    ('if (opts.flag) uploadFile()', '{flag: read()}'),
+    ('if (opts.flag) uploadFile()', '{...other, flag: true}'),
+    ('if (opts) { while (running) uploadFile() }', 'false'),
+    ('try { if (opts) uploadFile() } finally {}', 'false'),
+    ('if (opts) { ' * 9 + 'uploadFile()' + ' }' * 9, 'false'),
+])
+def test_branch_unknown_values_or_incomplete_evidence_cannot_exclude(js, body, argument):
+    [path] = _chains(js, f"""function uploadFile() {{}}
+function check(opts) {{ {body} }}
+function submit() {{ check({argument}) }}""")['paths']
+    assert path['branch_match'] == path['sites'][-1]['branch_match'] == 'unknown'
+
+
+def test_branch_shared_argument_mutation_and_candidate_calls_are_unknown(js):
+    [path] = _chains(js, """function uploadFile() {}
+function check(a, b) { a.flag = false; if (b.flag) uploadFile() }
+function submit() { const obj = {flag: true}; check(obj, obj) }""")['paths']
+    assert path['branch_match'] == 'unknown'
+    [path] = _chains(js, """function uploadFile() {}
+uploadFile = other
+function submit() { if (false) uploadFile() }""")['paths']
+    assert path['resolution'] == 'candidate' and path['branch_match'] == 'unknown'
+
+
+def test_branch_shadows_and_timing_of_mutations(js):
+    [path] = _chains(js, """function uploadFile(data) {}
+function check(opts) {
+  if (opts.flag) {
+    opts.flag = false
+    uploadFile(opts)
+  }
+}
+function submit() { check({flag: true}) }""")['paths']
+    assert path['branch_match'] == 'matched' and _argument_rows(path)['data']['status'] == 'unknown'
+    [path] = _chains(js, """function uploadFile() {}
+function check(flag) { { const flag = false; if (flag) uploadFile() } }
+function submit() { check(true) }""")['paths']
+    assert path['branch_match'] == 'excluded'
+
+
+def test_branch_stops_at_callback_and_does_not_require_parameter_flow(js):
+    [path] = _chains(js, """function uploadFile() {}
+function submit() {
+  if (outside) later(() => { const inside = true; if (inside) uploadFile() })
+}""")['paths']
+    assert path['stop_reason'] == 'anonymous_callback' and 'parameter_flow' not in path
+    assert path['branch_match'] == 'matched'
+    assert [g['expression'] for g in path['sites'][0]['conditions']] == ['inside']
+
+
+def test_branch_syntax_reused_without_an_extra_file_scan(js, monkeypatch):
+    from myagent_mcp import javascript_arguments, javascript_callers
+
+    guards, scans = [], []
+    collect, scan = javascript_arguments.call_conditions, javascript_callers._scan_references
+
+    def counted(node, deadline):
+        guards.append(node)
+        return collect(node, deadline)
+
+    def walk(*args, **kwargs):
+        scans.append(True)
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(javascript_arguments, 'call_conditions', counted)
+    monkeypatch.setattr(javascript_callers, '_scan_references', walk)
+    paths = _chains(js, """function uploadFile() {}
+function check(opts) { if (opts.ordinary) return; if (!opts.disabled) uploadFile() }
+function submit() { check({ordinary: true, disabled: false}); check({ordinary: false, disabled: false}) }""")['paths']
+    assert len(scans) == 1 and len(guards) == len(set(guards)) == 3
+    assert [p['branch_match'] for p in paths] == ['excluded', 'matched']
+
+
+def test_branch_module_capture_cannot_use_stale_initial_value(js):
+    [path] = _chains(js, """function uploadFile() {}
+let flag = true
+toggle()
+if (!flag) uploadFile()
+function toggle() { flag = false }""")['paths']
+    assert path['stop_reason'] == 'module_scope' and path['branch_match'] == 'unknown'
+
+
+def test_branch_utf8_switch_and_unconditional_call(js):
+    flag = '开关' * 28
+    guarded, plain = _chains(js, f"""function uploadFile() {{}}
+function submit() {{ const {flag} = true; if ({flag}) uploadFile(); uploadFile() }}""")['paths']
+    assert guarded['sites'][0]['argument_values'] == {flag: True}
+    assert guarded['branch_match'] == 'matched'
+    assert 'branch_match' not in plain and 'conditions' not in plain['sites'][0]
