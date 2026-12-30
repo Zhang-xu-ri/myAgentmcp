@@ -6,6 +6,8 @@ import time
 from .client_arguments import _inactive_arms, match_conditions
 from .client_conditions import call_conditions
 from .client_parameters import _properties
+from .javascript_callbacks import _outer
+from .javascript_dispatch import _written
 from .javascript_parameters import _items, parameters
 
 
@@ -92,6 +94,25 @@ def _scalar_copy(ref, value):
             and 'value' in value.get('fields', {}).get(key, {}))
 
 
+def _object_key(value):
+    origin = value['origin']
+    return origin['file_path'], origin['line'], origin['column']
+
+
+def _after_await(value, changes):
+    """Keep the call-time snapshot intact. Only invalidate potentially shared fields."""
+    if not value.get('fields'):
+        return value
+    changed = changes.get(_object_key(value), ())
+    if None in changed:
+        return _UNKNOWN
+    fields = {k: _UNKNOWN if k in changed else _after_await(v, changes)
+              for k, v in value['fields'].items()}
+    if fields == value['fields']:
+        return value
+    return {**value, 'fields': fields, 'status': 'partial'}
+
+
 def _forward(outputs):
     """Keep call-time evidence, but do not treat shared object references as independent values."""
     seen = {}
@@ -105,8 +126,7 @@ def _forward(outputs):
                 return False
             fields = current.get('fields')
             if fields:
-                origin = current['origin']
-                key = (origin['file_path'], origin['line'], origin['column'])
+                key = _object_key(current)
                 previous = seen.get(key)
                 if previous is not None:
                     outputs[previous] = outputs[decl] = _UNKNOWN
@@ -144,6 +164,13 @@ class _Flow:
                     continue
                 return None
             if ref.start_byte >= self.cutoff and not self.in_loop:
+                if self.track_changes and not scalar and ref.start_byte >= self.call.end_byte:
+                    # An alias or escape can expose any field. A dotted access only
+                    # exposes that property. A primitive argument is already a copy.
+                    member = ref.parent
+                    key = (_text(member.child_by_field_name('property'))
+                           if member.type == 'member_expression' else None)
+                    self.later.setdefault(decl, []).append((key, member))
                 continue
             if any(start <= ref.start_byte < end for start, end in self.inactive):
                 continue
@@ -178,13 +205,26 @@ class _Flow:
             if not decl:
                 return _UNKNOWN
             if decl in self.inputs:
-                return self.inputs[decl]
-            var = decl.parent
-            if (var.type != 'variable_declarator' or var.parent.type != 'lexical_declaration'
-                    or var.child_by_field_name('name') != decl or var.end_byte > node.start_byte):
-                return _UNKNOWN
-            init = var.child_by_field_name('value')
-            return self._read(init, init, depth+1)
+                value = self.inputs[decl]
+            else:
+                var = decl.parent
+                if (var.type != 'variable_declarator' or var.parent.type != 'lexical_declaration'
+                        or var.child_by_field_name('name') != decl or var.end_byte > node.start_byte):
+                    return _UNKNOWN
+                init = var.child_by_field_name('value')
+                value = self._read(init, init, depth+1)
+            if self.changes and self.suspension is not None and node.start_byte >= self.suspension:
+                value = _after_await(value, self.changes)
+            if value.get('fields') and decl in self.later:
+                for key, member in self.later[decl]:
+                    field = value['fields'].get(key, {})
+                    if 'value' in field and not _written(_outer(member)):
+                        continue
+                    self.pending.setdefault(_object_key(value), set()).add(key)
+                    # A child object may itself be passed as an argument.
+                    if field.get('fields'):
+                        self.pending.setdefault(_object_key(field), set()).add(None)
+            return value
         elif kind == 'member_expression':
             obj = self._read(node.child_by_field_name('object'), root, depth+1)
             key = _text(node.child_by_field_name('property'))
@@ -256,6 +296,8 @@ class _Flow:
 
     def _hop(self, step, inputs, certain, site):
         self.file, self.owner, self.call, destination, fn = step
+        self.suspension = self.scans[self.file][0].suspensions.get(self.owner)
+        self.later, self.pending = {}, {}
         self.inputs = inputs
         self.in_loop = False
         parent = self.call.parent
@@ -335,6 +377,8 @@ class _Flow:
     def attach(self, path, steps):
         # Cache declarations globally for this request, but never share values between paths.
         inputs, flow = {}, []
+        self.changes = {}
+        self.track_changes = any(owner in self.scans[file][0].suspensions for file, owner, *_ in steps)
         certain = path['stop_reason'] != 'candidate'
         for index, step in enumerate(steps):
             if time.monotonic() >= self.deadline:
@@ -342,6 +386,8 @@ class _Flow:
             # Paths with a shared suffix also share site dictionaries until this point.
             site = path['sites'][index] = path['sites'][index].copy()
             rows, inputs, limited = self._hop(step, inputs, certain, site)
+            for key, changes in self.pending.items():
+                self.changes.setdefault(key, set()).update(changes)
             if 'dispatch' in site:
                 resolution = site['dispatch']['resolution']
                 if resolution == 'excluded':

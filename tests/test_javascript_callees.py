@@ -119,6 +119,156 @@ def test_forward_cross_file_explicit_reexport_and_alias(js, tmp_path, monkeypatc
     assert 'src/unrelated.ts' not in packet.texts
 
 
+@pytest.mark.parametrize('wrapper,local,call', [
+    ('export const files = {upload: send}', 'files', 'files.upload'),
+    ('export const upload = send', 'upload', 'upload'),
+])
+def test_forward_keeps_each_import_with_its_own_file(js, tmp_path, wrapper, local, call):
+    source = f"import {{{local}}} from './bridge'\nfunction handleExport(){{ {call}('A') }}"
+    (tmp_path / 'bridge.ts').write_text("// bridge\nimport {uploadFile as send} from './api'\n" + wrapper)
+    (tmp_path / 'api.ts').write_text("// api\n\n\nexport function uploadFile(file){}")
+    result = _trace(js, source, packet=SourcePacket(js.workspace, max_chars=4000))
+    [row] = result['cross_file_chains']['paths']
+    assert row['functions'] == ['handleExport', 'uploadFile']
+    [site] = row['sites']
+    assert (site['file_path'], site['import_line'], site['local_name'], site['specifier']) == (
+        'page.ts', 1, local, './bridge')
+    assert (site['export_name'], site['export_file_path'], site['export_line']) == (local, 'bridge.ts', 3)
+    assert (site['target_file_path'], site['target_line']) == ('api.ts', 4)
+    [binding] = site['binding_imports']
+    assert (binding['file_path'], binding['import_line'], binding['local_name'], binding['specifier']) == (
+        'bridge.ts', 2, 'send', './api')
+    assert (binding['export_name'], binding['export_file_path'], binding['export_line']) == (
+        'uploadFile', 'api.ts', 4)
+
+
+def test_forward_reexports_stay_with_the_correct_binding(js, tmp_path):
+    source = "import {run as start} from './index'\nfunction handleExport(){start()}"
+    for name, text in {
+        'index.ts': "export {run} from './bridge'",
+        'bridge.ts': "// bridge\nimport {submit as local} from './service'\nexport const run = local",
+        'service.ts': "import save from './barrel'\nexport const submit=save",
+        'barrel.ts': "import api from './api'\nexport default api",
+        'api.ts': "export default () => {}",
+    }.items():
+        (tmp_path / name).write_text(text, encoding='utf8')
+    result = _trace(js, source, packet=SourcePacket(js.workspace, max_chars=4000))
+    [row] = result['cross_file_chains']['paths']
+    [site] = row['sites']
+    assert row['functions'] == ['handleExport', 'save']
+    assert (site['local_name'], site['specifier']) == ('start', './index')
+    assert [(r['file_path'], r['specifier']) for r in site['reexports']] == [('index.ts', './bridge')]
+    first, second = site['binding_imports']
+    assert (first['file_path'], first['import_line'], first['specifier']) == ('bridge.ts', 2, './service')
+    assert (second['file_path'], second['local_name'], second['specifier']) == ('service.ts', 'save', './barrel')
+    [via] = second['reexports']
+    assert (via['file_path'], via['import_line'], via['local_name'], via['specifier'], via['line']) == (
+        'barrel.ts', 1, 'api', './api', 2)
+
+
+def test_missing_second_import_keeps_page_evidence(js, tmp_path):
+    source = "import {start} from './bridge'\nfunction handleExport(){start()}"
+    (tmp_path / 'bridge.ts').write_text("// bridge\nimport save from './missing'\nexport const start = save")
+    [site] = _trace(js, source, packet=SourcePacket(js.workspace, max_chars=4000))['unresolved']
+    assert (site['file_path'], site['specifier'], site['import_line']) == ('page.ts', './bridge', 1)
+    [via] = site['binding_imports']
+    assert (via['file_path'], via['specifier'], via['import_line']) == ('bridge.ts', './missing', 2)
+    assert site['reason'] == 'unresolved_module'
+
+
+@pytest.mark.parametrize('cross', [False, True])
+@pytest.mark.parametrize('register,method,arg_source', [
+    ('task.then(done)', 'then', 'fulfilled_value'),
+    ('setTimeout(done, 20, true)', 'setTimeout', 'timer_argument'),
+    ('items.map(done)', 'map', 'element'),
+])
+def test_stable_alias_callback_agrees_in_both_directions(js, tmp_path, cross, register, method, arg_source):
+    api = 'export async function uploadFile(file){}'
+    head = "import {uploadFile as send} from './api'" if cross else api + '\nconst send = uploadFile'
+    source = f"""{head}
+function handleExport(task){{
+  const step = send
+  const done = step
+  {register}
+}}"""
+    (tmp_path / 'api.ts').write_text(api, encoding='utf8')
+    (tmp_path / 'page.ts').write_text(source, encoding='utf8')
+    packet = SourcePacket(js.workspace, max_chars=4000)
+    forward = _trace(js, source, packet=packet)
+    reverse = _trace(js, api if cross else source, path='api.ts' if cross else 'page.ts',
+                     direction='incoming', target={'name': 'uploadFile'}, packet=packet)
+    assert not reverse['callers'] and not forward['callees']
+    for result in (forward, reverse):
+        group = result['cross_file_chains' if cross else 'chains']
+        assert not group['paths'] and not group['truncated']
+        [path] = group['callback_paths']
+        assert path['functions'] == ['handleExport', 'uploadFile']
+        assert path['resolution'] == 'candidate' and path['branch_match'] == 'unknown'
+        [site] = path['sites']
+        assert site['line'] == site['callback']['line'] == (5 if cross else 6)
+        assert site['callback']['method'] == method
+        [arg] = path['parameter_flow'][0]['arguments']
+        assert arg['source'] == arg_source
+        if method == 'setTimeout':
+            assert arg['value'] is True
+
+
+def test_reassigned_callback_alias_does_not_bind_to_old_target(js):
+    source = """function uploadFile() {}
+function other() {}
+function handleExport(task){ let done = uploadFile; done = other; task.then(done) }"""
+    reverse = _trace(js, source, direction='incoming', target={'name': 'uploadFile'})
+    assert not reverse.get('chains', {}).get('callback_paths')
+    forward = _trace(js, source)
+    assert not forward['chains'].get('callback_paths')
+    assert any(r['reason'] == 'unstable_callback_binding' for r in forward['unresolved'])
+
+
+def test_alias_callback_respects_scopes_and_does_not_duplicate_direct_calls(js):
+    source = """function uploadFile() {}
+const done = uploadFile
+function shadow(task, done) { task.then(done) }
+function fake(setTimeout) { setTimeout(done, 1) }
+function wrapped(task) { task.then(done()) }
+function schedule(task) { task.then(done, done) }
+function custom() { const db = {then(){}}; db.then(done) }"""
+    reverse = _trace(js, source, direction='incoming', target={'name': 'uploadFile'})
+    assert [c['name'] for c in reverse['callers']] == ['wrapped']
+    chains = reverse['chains']
+    assert [p['functions'][0] for p in chains['paths']] == ['wrapped']
+    assert [(p['functions'][0], p['sites'][0]['callback']['position']) for p in chains['callback_paths']] == [
+        ('schedule', 1), ('schedule', 2)]
+
+
+@pytest.mark.parametrize('mutate', [False, True])
+def test_wrapped_function_alias_callback_keeps_page_and_bridge_separate(js, tmp_path, mutate):
+    api = 'export function uploadFile(file){}'
+    page = """import {files} from './bridge'
+function handleExport(task) {
+  const done = files.upload
+  task.then(done)
+}"""
+    wrong = "import {files} from './bridge'; function wrong(task){task.then(files)}"
+    bridge = "// header\nimport {uploadFile as send} from './api'\nexport const files = {upload:send}"
+    if mutate:
+        bridge += '\nfiles.upload = other'
+    for name, source in [('api.ts', api), ('bridge.ts', bridge), ('page.ts', page), ('wrong.ts', wrong)]:
+        (tmp_path / name).write_text(source, encoding='utf8')
+    packet = SourcePacket(js.workspace, max_chars=4000)
+    forward = _trace(js, page, packet=packet)
+    reverse = _trace(js, api, path='api.ts', direction='incoming', target={'name': 'uploadFile'}, packet=packet)
+    for result in (forward, reverse):
+        callbacks = result.get('cross_file_chains', {}).get('callback_paths', [])
+        if mutate:
+            assert not callbacks
+            continue
+        [row] = callbacks
+        assert row['resolution'] == 'candidate' and row['functions'] == ['handleExport', 'uploadFile']
+        [site] = row['sites']
+        assert (site['file_path'], site['local_name'], site['import_line']) == ('page.ts', 'files', 1)
+        assert site['callback']['method'] == 'then'
+
+
 def test_recursive_branch_does_not_hide_sibling_and_depth_is_bounded(js):
     source = """function handleExport(){ run(); flush() }
 function run(){ handleExport() }
@@ -246,3 +396,82 @@ def test_forward_alias_chain_and_cross_file_cycle(js, tmp_path):
     assert row['functions'] == ['handleExport', 'send', 'handleExport']
     assert row['stop_reason'] == 'cycle'
     assert result['cross_file_chains']['files_scanned'] == 2
+
+
+@pytest.mark.parametrize('direction', ['incoming', 'outgoing'])
+@pytest.mark.parametrize('update', ['opts.flag = true', 'const alias=opts; alias.flag=true', 'change(opts)'])
+@pytest.mark.parametrize('suspended', [True, False])
+def test_async_object_evidence_is_valid_only_until_suspension(js, direction, update, suspended):
+    source = f"""function handleExport() {{
+  const opts = {{flag:false}}
+  check(opts)
+  {update}
+}}
+async function check(opts) {{
+  {'await pause()' if suspended else ''}
+  if (opts.flag) download(opts.flag)
+  {'' if suspended else 'await pause()'}
+}}
+function download(flag) {{}}"""
+    target = {'name': 'download' if direction == 'incoming' else 'handleExport'}
+    [row] = _trace(js, source, target=target, direction=direction)['chains']['paths']
+    assert row['branch_match'] == ('unknown' if suspended else 'excluded')
+    assert row['parameter_flow'][0]['arguments'][0]['fields']['flag']['value'] is False
+    assert row['parameter_flow'][-1]['arguments'][0]['status'] == ('unknown' if suspended else 'known')
+
+
+@pytest.mark.parametrize('update', ['', 'opts.other = true', 'const view = opts.flag'])
+def test_unaffected_field_and_copied_primitive_survive_await(js, update):
+    source = f"""function handleExport() {{
+  const opts = {{flag:false}}
+  check(opts, opts.flag)
+  {update}
+}}
+async function check(opts, saved) {{
+  await pause()
+  if (opts.flag) download(saved)
+}}
+function download(flag) {{}}"""
+    [row] = _trace(js, source)['chains']['paths']
+    assert row['branch_match'] == 'excluded'
+    assert row['parameter_flow'][-1]['arguments'][0]['value'] is False
+
+
+def test_async_dynamic_key_cannot_exclude_changed_target(js):
+    source = """function handleExport(){const opts={kind:'preview'}; relay(opts); opts.kind='upload'}
+function relay(opts){ check(opts) }
+async function check(opts){ await pause(); actions[opts.kind]() }
+const actions={upload:download, preview:preview}
+function download(){}
+function preview(){}"""
+    for name in ('download', 'preview'):
+        result = _trace(js, source, direction='incoming', target={'name': name})
+        [row] = result['chains']['paths']
+        assert row['resolution'] == 'candidate'
+        assert 'key_value' not in row['sites'][-1]['dispatch']
+
+
+@pytest.mark.parametrize('init,read,expected', [
+    ('opts', 'copy.flag', 'unknown'),
+    ('opts.flag', 'copy', 'excluded'),
+])
+def test_local_copy_before_await_distinguishes_object_and_primitive(js, init, read, expected):
+    source = f"""function handleExport(){{const opts={{flag:false}}; check(opts); opts.flag=true}}
+async function check(opts) {{
+  const copy = {init}
+  await pause()
+  if ({read}) download({read})
+}}
+function download(flag) {{}}"""
+    [row] = _trace(js, source)['chains']['paths']
+    assert row['branch_match'] == expected
+    assert row['parameter_flow'][-1]['arguments'][0].get('value') is (False if expected == 'excluded' else None)
+
+
+def test_async_nested_argument_is_still_shared_with_caller(js):
+    source = """function handleExport(){const opts={data:{flag:false}}; check(opts.data); opts.data.flag=true}
+async function check(data) {await ready(); if (data.flag) download(data.flag)}
+function download(flag) {}"""
+    [row] = _trace(js, source)['chains']['paths']
+    assert row['branch_match'] == 'unknown'
+    assert row['parameter_flow'][-1]['arguments'][0]['status'] == 'unknown'

@@ -91,7 +91,7 @@ def method_target(refs, wanted, candidate, exact):
             if candidate.get('object_name') and candidate['object_name'] != decl.text.decode():
                 continue
             qualified = candidate.get('qualified_name') or ''
-            if not line and '.' in qualified and qualified.split('.')[-2] != decl.text.decode():
+            if '.' in qualified and qualified.split('.')[-2] != decl.text.decode() and not candidate.get('object_name'):
                 continue
         matches.append((decl.parent.parent, fn, []))
     if len(matches) == 1:
@@ -188,27 +188,32 @@ def _assignment(refs, assignment, deadline):
     return None, None, None
 
 
-def dispatch_calls(refs, fn, deadline, *, imported=None):
+def dispatch_calls(refs, fn, deadline, *, imported=None, callback_refs=None):
     """Follow only references bound to this declaration. Aliases add no call depth."""
     prop = _property(fn)
     if imported:
         seed = fn
-        key, table = imported
+        keys, table, unstable = imported
     elif prop.parent.type == 'object':
         seed = _declarator(prop.parent)
         key = _key(prop.child_by_field_name('key') or prop.child_by_field_name('name'))
         table = prop.parent
+        keys, unstable = (key,), False
     else:
         seed = (fn if fn.type == 'identifier' else _declarator(fn) or fn.child_by_field_name('name'))
-        key = table = None
+        keys, table, unstable = (None,), None, False
     if not seed:
         return [], []
 
-    pending = deque([(seed, key, table, 'member' if key else 'direct', False)])
+    pending = deque((seed, key, table, 'member' if key else 'direct', unstable) for key in keys)
     seen, unsafe, tables, found, exports = set(), set(), {}, {}, []
+    repacked, writes, captured = {}, {}, {}
+    callback_uses = []
     remaining = 4096
     while pending:
         decl, key, table, kind, changed = pending.popleft()
+        if key and changed:
+            unsafe.add(table)
         if (decl, key) in seen:
             continue
         if remaining < 0 or len(seen) >= 64 or time.monotonic() >= deadline:
@@ -223,7 +228,7 @@ def dispatch_calls(refs, fn, deadline, *, imported=None):
         if key:
             if changed or tables[table][1]:
                 unsafe.add(table)
-            if decl.parent.type == 'variable_declarator':
+            if decl.parent.type == 'variable_declarator' or (imported and decl == seed):
                 exports.append((decl, key, table))
         for ref, owner, write in uses:
             remaining -= 1
@@ -234,6 +239,10 @@ def dispatch_calls(refs, fn, deadline, *, imported=None):
                 continue
             value = _outer(ref)
             parent = value.parent
+            # Defer alias callbacks until writes through other receiver aliases are known.
+            if kind == 'alias' and not changed and parent.type == 'arguments':
+                callback_uses.append((ref, table))
+                continue
             dynamic = False
             if key:
                 if parent.type in ('member_expression', 'subscript_expression') and parent.child_by_field_name('object') == value:
@@ -243,12 +252,17 @@ def dispatch_calls(refs, fn, deadline, *, imported=None):
                         continue
                     value = _outer(parent)
                     if _written(value):
-                        unsafe.add(table)
+                        statement = value.parent.parent
+                        if statement.type == 'expression_statement' and statement.parent.type == 'program':
+                            writes[table] = min(writes.get(table, value.start_byte), value.start_byte)
+                        else:
+                            unsafe.add(table)
                         continue
                     dynamic = selected is None
                 elif (alias := _declarator(value)):
                     if alias.type == 'object_pattern':
                         for name in _unpack(alias, key):
+                            captured[name] = value.parent.parent
                             pending.append((name, None, table, 'destructured', changed))
                     elif alias.type == 'identifier':
                         pending.append((alias, key, table, 'member', changed))
@@ -279,6 +293,8 @@ def dispatch_calls(refs, fn, deadline, *, imported=None):
                 if key:
                     found[parent][2]['keys'].append(key)
             elif not dynamic and (alias := _declarator(value)) and alias.type == 'identifier':
+                if key or decl in captured:
+                    captured[alias] = value.parent.parent if key else captured[decl]
                 pending.append((alias, None, table, 'alias', changed))
             elif parent.type == 'assignment_expression' and parent.child_by_field_name('right') == value:
                 alias, field, obj = _assignment(refs, parent, deadline)
@@ -292,7 +308,25 @@ def dispatch_calls(refs, fn, deadline, *, imported=None):
                 else:
                     continue
                 if field and obj.type == 'object' and (alias := _declarator(obj)) and alias.type == 'identifier':
+                    if table is not None:
+                        repacked.setdefault(table, set()).add((obj, captured.get(decl)))
                     pending.append((alias, field, obj, 'member', changed))
+    # A receiver alias can reveal a write after its method was already followed into
+    # another object. Propagate that uncertainty before publishing calls or exports.
+    # A top-level function value copied before a later property write is independent.
+    for table, first_write in writes.items():
+        for obj, copy in repacked.get(table, ()):
+            if not copy or copy.parent.type != 'program' or copy.end_byte > first_write:
+                unsafe.add(obj)
+    affected = list(unsafe)
+    while affected:
+        for obj, _ in repacked.get(affected.pop(), ()):
+            if obj not in unsafe:
+                unsafe.add(obj)
+                affected.append(obj)
+    unsafe.update(writes)
+    if callback_refs is not None and not refs.dispatch_limited:
+        callback_refs.extend(ref for ref, obj in callback_uses if obj not in unsafe)
     calls = []
     for call, (owner, obj, info) in found.items():
         if time.monotonic() >= deadline:

@@ -1266,7 +1266,7 @@ def _resolve_source_target(engine, packet, path, digest, line, symbol, declarati
     """Share current-file selection and binding checks across source readers."""
     lookup = _lookup_spelling(path, symbol)
     target = _select_target(declarations, line, lookup)
-    if lookup and '.' in lookup and (not target or target.get('kind') == 'method'):
+    if lookup and '.' in lookup and (not target or target.get('kind') in ('method', 'function')):
         from .javascript_dispatch import object_method_target
         # A synthesized module.method name can collide with an explicit object.method.
         target = object_method_target(packet, path, digest, lookup, engine.index.tree_sitter, deadline) or target
@@ -1616,7 +1616,7 @@ def build_code_context(engine, path: str, *, line: int, symbol: str | None,
     target = _select_target(declarations, line, lookup, declarations_limited)
     object_fallback = None
     if (not declarations_limited and lookup and '.' in lookup
-            and (not target or target.get('kind') == 'method')):
+            and (not target or target.get('kind') in ('method', 'function'))):
         from .javascript_dispatch import object_method_target
         object_fallback = object_method_target(packet, path, digest, lookup, engine.index.tree_sitter, deadline)
         target = object_fallback or target

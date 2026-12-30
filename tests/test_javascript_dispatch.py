@@ -144,6 +144,71 @@ function wrong() { dispatch('remove', 'photo') }""",
     assert path['parameter_flow'][-1]['arguments'][0]['value'] == 'photo'
 
 
+@pytest.mark.parametrize('extract', ['const send = api.send', 'const {send} = api'])
+@pytest.mark.parametrize('mutation', ['', 'api.send = other', 'if (flag) alias.send = other'])
+def test_repacked_method_keeps_receiver_uncertainty(js, extract, mutation):
+    result = lookup(js, f"""function uploadFile() {{}}
+function other() {{}}
+const api = {{send: uploadFile}}
+const alias = api
+{mutation}
+{extract}
+const wrap = {{send}}
+const wrapped = wrap.send
+const actions = {{wrapped}}
+function submit() {{ actions.wrapped() }}""")
+    expected = 'candidate' if mutation else 'lexical'
+    [caller] = result['callers']
+    [row] = result['chains']['paths']
+    assert caller['resolution'] == row['resolution'] == expected
+    assert row['sites'][0]['dispatch']['resolution'] == expected
+
+
+@pytest.mark.parametrize('extract', ['const send = api.send', 'const {send} = api'])
+def test_method_copied_before_top_level_replacement_remains_stable(js, extract):
+    result = lookup(js, f"""function uploadFile() {{}}
+const api = {{send: uploadFile}}
+{extract}
+api.send = other
+const actions = {{send}}
+function submit() {{ actions.send() }}""")
+    [row] = result['chains']['paths']
+    assert row['resolution'] == 'lexical'
+
+
+@pytest.mark.parametrize('file,member', [
+    ('api.ts', 'upload: x => x'), ('api.ts', 'upload(x) {return x}'),
+    ('service.ts', 'upload: x => x'), ('api.ts', None),
+])
+def test_qualified_member_takes_precedence_over_module_spelling(js, file, member):
+    obj = f'const api = {{ {member} }}' if member else ''
+    text = f"""function upload() {{}}
+{obj}
+function submit() {{ api.upload(1) }}
+function free() {{ upload() }}"""
+    (js.workspace.root / file).write_text(text, encoding='utf8')
+    js.index.refresh()
+    js.guard.baseline_fingerprint = js.index.index_fingerprint()
+    for mode in ('source', 'indexed'):
+        for symbol, expected in [('api.upload', 'submit' if member else 'free'), ('upload', 'free')]:
+            result = code_context(js, file, symbol=symbol, mode=mode)
+            assert not result['error']
+            evidence = result['data']['test_evidence']
+            if symbol == 'upload' and member and result['data']['target_resolution'] == 'not_resolved':
+                assert not evidence.get('javascript_same_file_callers')
+                continue
+            assert [c['name'] for c in evidence['javascript_same_file_callers']] == [expected]
+            assert evidence['javascript_same_file_chains']['paths'][0]['functions'] == [expected, 'upload']
+
+
+def test_qualified_direct_query_avoids_same_named_free_function(js):
+    result = lookup(js, """function upload() {}
+const api = {upload: x => x}
+function submit() {api.upload(1)}
+function free() {upload()}""", target={'name': 'upload', 'qualified_name': 'api.upload'})
+    assert [c['name'] for c in result['callers']] == ['submit']
+
+
 @pytest.mark.parametrize('definition', [
     'export const api = {upload: uploadFile}',
     'const api = {upload: uploadFile}; export {api}',

@@ -538,6 +538,152 @@ function click() { a(); b() }""",
     assert 'javascript_cross_file_chains' not in _cross_context(js, files, include_tests=False)
 
 
+@pytest.mark.parametrize('skip_count,limit', [(2, 1), (2, 2), (5, 4), (5, 5)])
+@pytest.mark.parametrize('valid_first', [True, False])
+def test_excluded_import_dispatches_do_not_spend_path_slots(js, skip_count, limit, valid_first):
+    skip = [f"function skip{i}(){{const opts={{mode:'remove'}}; actions[opts.mode]({i})}}"
+            for i in range(skip_count)]
+    skip.insert(0 if valid_first else len(skip), 'function submit(){actions.upload(42)}')
+    cross = _cross_context(js, {
+        'api.ts': 'export function uploadFile(id){}',
+        'page.ts': """import {uploadFile} from './api'
+const actions = {upload:uploadFile, remove:other}
+""" + '\n'.join(skip),
+    }, max_related=limit)['javascript_cross_file_chains']
+    [row] = cross['paths']
+    assert row['functions'] == ['submit', 'uploadFile']
+    assert row['parameter_flow'][0]['arguments'][0]['value'] == 42
+    assert not cross['truncated']
+
+
+def test_unknown_dispatch_is_a_candidate_and_real_overflow_is_reported(js):
+    files = {
+        'api.ts': 'export function uploadFile(){}',
+        'page.ts': """import {uploadFile} from './api'
+const actions = {upload:uploadFile, remove:other}
+function skip(){const opts={mode:'remove'}; actions[opts.mode]()}
+function submit(){actions.upload()}
+function choose(mode){actions[mode]()}""",
+    }
+    limited = _cross_context(js, files, max_related=1)['javascript_cross_file_chains']
+    assert [row['functions'][0] for row in limited['paths']] == ['submit']
+    assert limited['truncated'] and limited['truncated_reasons'] == ['path_limit']
+    both = _cross_context(js, files, max_related=2)['javascript_cross_file_chains']
+    assert [(p['functions'][0], p['resolution']) for p in both['paths']] == [
+        ('submit', 'lexical'), ('choose', 'candidate')]
+    assert not both['truncated']
+
+
+@pytest.mark.parametrize('mutation', ['', 'api.upload = other'])
+def test_imported_function_repacked_in_exported_object(js, mutation):
+    files = {
+        'api.ts': 'export function uploadFile(id){}',
+        'service.ts': """import {uploadFile as send} from './api'
+export const api = {upload:send, remove:other}
+""" + mutation,
+        'barrel.ts': "export {api as files} from './service'",
+        'page.ts': """import { files as client } from './barrel'
+function submit(){client.upload(9)}
+function wrong(){client.remove(0)}
+function mock(client){client.upload(0)}""",
+        'other.ts': 'export const api={upload:other}',
+        'wrong.ts': "import {api} from './other'; function wrong(){api.upload(0)}",
+    }
+    cross = _cross_context(js, files)['javascript_cross_file_chains']
+    [row] = cross['paths']
+    assert row['functions'] == ['submit', 'uploadFile']
+    assert row['resolution'] == ('candidate' if mutation else 'lexical')
+    [site] = row['sites']
+    assert (site['file_path'], site['local_name'], site['export_name']) == ('page.ts', 'client', 'files')
+    assert [s['file_path'] for s in site['reexports']] == ['barrel.ts', 'service.ts']
+    assert site['reexports'][1]['members'] == ['upload']
+    assert site['reexports'][1]['import_line'] == 1
+    assert site['dispatch']['resolution'] == row['resolution']
+    if not mutation:
+        assert row['parameter_flow'][0]['arguments'][0]['value'] == 9
+
+
+def test_forward_reverse_agree_on_multiple_keys_of_imported_function(js):
+    from myagent_mcp.javascript_callers import javascript_call_chains
+    files = {
+        'api.ts': 'export function uploadFile(id){}',
+        'service.ts': "import {uploadFile} from './api'; export const api={send:uploadFile, retry:uploadFile}",
+        'page.ts': """import {api} from './service'
+function submit(){api.send(1)}
+function retry(){api.retry(2)}""",
+    }
+    cross = _cross_context(js, files)['javascript_cross_file_chains']
+    assert [row['functions'] for row in cross['paths']] == [
+        ['submit', 'uploadFile'], ['retry', 'uploadFile']]
+    for row in cross['paths']:
+        result = javascript_call_chains(files['page.ts'], 'page.ts', {'name': row['functions'][0]},
+                                        runtime=js.index.tree_sitter, deadline=time.monotonic()+5,
+                                        packet=SourcePacket(js.workspace, max_chars=4000), direction='outgoing')
+        [forward] = result['cross_file_chains']['paths']
+        assert forward['functions'] == row['functions']
+        assert forward['parameter_flow'] == row['parameter_flow']
+
+
+def test_wrapped_default_function_keeps_its_import_name_in_both_directions(js):
+    from myagent_mcp.javascript_callers import javascript_call_chains
+    files = {
+        'api.ts': 'function uploadFile(id){}\nexport default (id:number) => uploadFile(id)',
+        'service.ts': "import save from './api'; export const api={send:save}",
+        'page.ts': "import {api} from './service'; function submit(){api.send(123)}",
+    }
+    [reverse] = _cross_context(js, files)['javascript_cross_file_chains']['paths']
+    result = javascript_call_chains(files['page.ts'], 'page.ts', {'name': 'submit'}, direction='outgoing',
+                                    runtime=js.index.tree_sitter, deadline=time.monotonic()+5,
+                                    packet=SourcePacket(js.workspace, max_chars=4000))
+    [forward] = result['cross_file_chains']['paths']
+    assert reverse['functions'] == forward['functions'] == ['submit', 'save', 'uploadFile']
+    assert reverse['parameter_flow'] == forward['parameter_flow']
+
+
+def test_one_dynamic_site_for_multiple_wrapped_keys_uses_one_path_slot(js):
+    files = {
+        'api.ts': 'export function uploadFile(){}',
+        'service.ts': "import {uploadFile as send} from './api'; export const api={send, retry:send}",
+        'page.ts': "import {api} from './service'; function submit(mode){api[mode]()}",
+    }
+    cross = _cross_context(js, files, max_related=1)['javascript_cross_file_chains']
+    [row] = cross['paths']
+    assert row['resolution'] == 'candidate' and not cross['truncated']
+    assert set(row['sites'][0]['dispatch']['keys']) == {'send', 'retry'}
+
+
+def test_imported_receiver_modified_before_reexport_remains_uncertain(js):
+    cross = _cross_context(js, {
+        'api.ts': 'export function uploadFile(){}',
+        'service.ts': "import {uploadFile} from './api'; export const api={send:uploadFile}",
+        'bridge.ts': "import {api} from './service'; api.send = other; export {api as files}",
+        'page.ts': "import {files} from './bridge'; function submit(){files.send()}",
+    })['javascript_cross_file_chains']
+    [row] = cross['paths']
+    assert row['functions'] == ['submit', 'uploadFile']
+    assert row['resolution'] == row['sites'][0]['dispatch']['resolution'] == 'candidate'
+
+
+def test_cross_file_candidates_have_a_separate_visit_limit(js, monkeypatch):
+    from myagent_mcp.javascript_import_callers import ImportCallers
+    original = ImportCallers.callers
+
+    def many_skips(self, *args, **kwargs):
+        for edge in original(self, *args, **kwargs):
+            for _ in range(260):
+                yield edge
+
+    monkeypatch.setattr(ImportCallers, 'callers', many_skips)
+    cross = _cross_context(js, {
+        'api.ts': 'export function uploadFile(){}',
+        'page.ts': """import {uploadFile} from './api'
+const actions = {upload:uploadFile, remove:other}
+function skip(){const opts={mode:'remove'}; actions[opts.mode]()}""",
+    }, max_related=1)['javascript_cross_file_chains']
+    assert cross['truncated'] and 'visit_limit' in cross['truncated_reasons']
+    assert 'path_limit' not in cross['truncated_reasons'] and not cross['paths']
+
+
 def test_index_and_configured_imports_reach_compact_and_full_views(js, tmp_path):
     import asyncio
     from myagent_mcp.server import create_server

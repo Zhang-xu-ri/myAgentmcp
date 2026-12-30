@@ -123,8 +123,14 @@ class _Forward:
 
     def imported(self, file, decl, site, member):
         stmt, key = _import_binding(decl)
-        site.update(import_line=stmt.start_point.row+1, local_name=decl.text.decode(),
-                    export_name=key.decode(), specifier=stmt.child_by_field_name('source').text[1:-1].decode())
+        # Each binding has its own import and export locations. The outer site
+        # always describes the caller, even when a later dependency is missing.
+        binding = site
+        if 'import_line' in site:
+            binding = {'file_path': file}
+            site.setdefault('binding_imports', []).append(binding)
+        binding.update(import_line=stmt.start_point.row+1, local_name=decl.text.decode(),
+                       export_name=key.decode(), specifier=stmt.child_by_field_name('source').text[1:-1].decode())
         if not self.modules.packet:
             raise _Unresolved('source_packet_required')
         seen = set()
@@ -153,17 +159,20 @@ class _Forward:
                 raise _Unresolved('export_not_found')
             stmt, value, forwarded = exports[key]
             line = stmt.start_point.row+1
+            step = {'file_path': file, 'line': line, 'export_name': key.decode()}
             if forwarded is None:
                 value = _unwrap(value)
                 if value.type == 'identifier':
                     declaration = value.parent.type in js._FUNCTIONS | {'variable_declarator'}
                     value = self.binding(file, value, site, member, declaration=declaration)
                 if value.parent.type not in ('import_specifier', 'import_clause'):
-                    site['export_line'] = line
+                    binding.update(export_file_path=file, export_line=line)
                     return file, value
                 stmt, forwarded = _import_binding(value)
-            site.setdefault('reexports', []).append({'file_path': file, 'line': line,
-                'source_name': forwarded.decode(), 'export_name': key.decode()})
+                step.update(import_line=stmt.start_point.row+1, local_name=value.text.decode())
+            step.update(source_name=forwarded.decode(),
+                        specifier=stmt.child_by_field_name('source').text[1:-1].decode())
+            binding.setdefault('reexports', []).append(step)
             key = forwarded
 
     def binding(self, file, ref, site, member, *, declaration=False):
@@ -256,6 +265,8 @@ class _Forward:
             site = {**base, **extra, 'resolution': 'lexical'}
             try:
                 dest, target = self.resolve(file, expr, call, site)
+                if 'callback' in site and site['resolution'] == 'candidate':
+                    raise _Unresolved('unstable_callback_binding')
             except _Unresolved as exc:
                 reason = str(exc)
                 if reason.endswith('_budget') or reason in ('syntax_error', 'parser_unavailable', 'read_error',
@@ -271,7 +282,8 @@ class _Forward:
                     self.reasons.add('unresolved_limit')
                 continue
             label = js._caller_label(target)
-            name = label.text.decode() if label else site.get('local_name', '<anonymous>')
+            binding = site['binding_imports'][-1] if site.get('binding_imports') else site
+            name = label.text.decode() if label else binding.get('local_name', '<anonymous>')
             site.update(target_file_path=dest, target_line=target.start_point.row+1,
                         target_column=target.start_point.column)
             yield name, site, (file, fn, call, dest, target)

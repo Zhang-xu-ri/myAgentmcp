@@ -209,23 +209,38 @@ class ImportCallers:
                 for exported, ref in bindings:
                     yield file, exported, ref, stmt
 
-    def object_callers(self, path, objects):
-        """Follow an exported object by its own name, carrying the target property."""
+    def _object_exports(self, objects, source_import=None):
+        """Group properties of the same binding so one dynamic call remains one site."""
+        grouped = {}
         for decl, key, table, unstable in objects:
-            statement = decl.parent.parent
-            if statement.parent.type == 'export_statement':
-                statement = statement.parent
-            yield from self.callers(path, statement, decl.text, member=(key, table, unstable))
+            grouped.setdefault((decl, table, unstable), []).append(key)
+        for (decl, table, unstable), keys in grouped.items():
+            if time.monotonic() >= self.deadline:
+                self.reasons.add('time_budget')
+                return
+            if decl.parent.type in ('import_specifier', 'import_clause'):
+                statement = source_import
+            else:
+                statement = decl.parent.parent
+                if statement.parent.type == 'export_statement':
+                    statement = statement.parent
+            for public, line in _exports(statement, decl.text).items():
+                yield public, line, (tuple(keys), table, unstable)
 
-    def callers(self, path, statement, name, *, member=None):
+    def callers(self, path, statement, name, *, objects=()):
         """Follow named module bindings without adding a function call for a re-export."""
         exports = _exports(statement, name)
-        if not exports:
-            return
-        pending = deque([(path, exports, [], 'lexical')])
-        seen = {(path, key) for key in exports}
+        pending = deque()
+        seen = {(path, key, None) for key in exports}
+        if exports:
+            pending.append((path, exports, [], 'lexical', None))
+        for public, line, member in self._object_exports(objects):
+            identity = path, public, member[0]
+            if identity not in seen:
+                seen.add(identity)
+                pending.append((path, {public: line}, [], 'lexical', member))
         while pending:
-            module, names, via, binding = pending.popleft()
+            module, names, via, binding, member = pending.popleft()
             for file, key, ref, stmt in self._imports(module, names):
                 if time.monotonic() >= self.deadline:
                     self.reasons.add('time_budget')
@@ -233,12 +248,12 @@ class ImportCallers:
                 line = stmt.start_point.row+1
                 resolution = binding
                 if stmt.type == 'export_statement':
-                    forwarded = {ref.text: line}
+                    forwarded = [(ref.text, line, member)]
                 else:
                     if file not in self.scans:
                         self.scans[file] = js._scan_references(self.roots[file], self.deadline)
                     direct, status = js._chain_calls(self.scans[file], ref.text, None, self.deadline, exact=ref,
-                                                     imported=member[:2] if member else None)
+                                                     imported=member)
                     if not direct:
                         self.reasons.add('time_budget' if time.monotonic() >= self.deadline else status)
                         continue
@@ -250,19 +265,22 @@ class ImportCallers:
                         details['reexports'] = via
                     if self.scans[file][0].dispatch_limited:
                         self.reasons.add('dispatch_budget')
+                    forwarded = []
                     if not member:
                         for call, owner in direct[2]:
                             yield file, call, owner, resolution, details
-                        for call, owner, callback in direct[3]:
-                            yield file, call, owner, resolution, {**details, 'callback': callback}
+                        forwarded = [(public, at, None) for public, at in _exports(stmt, ref.text).items()]
+                    for call, owner, callback in direct[3]:
+                        yield file, call, owner, resolution, {**details, 'callback': callback}
                     for call, owner, dispatch in direct[4]:
-                        if member and member[2]:
-                            dispatch.update(resolution='candidate', reason='unstable_binding')
                         yield file, call, owner, resolution, {**details, 'dispatch': dispatch}
-                    forwarded = _exports(stmt, ref.text)
+                    # An imported function can become a property of a newly exported object.
+                    # This changes the binding to follow, not the number of calls.
+                    forwarded.extend(self._object_exports(direct[5], stmt))
 
-                for public, export_line in forwarded.items():
-                    if (file, public) in seen:
+                for public, export_line, next_member in forwarded:
+                    identity = file, public, next_member[0] if next_member else None
+                    if identity in seen:
                         continue
                     if file not in self.export_counts:
                         self.export_counts[file] = _export_counts(self.roots[file])
@@ -272,9 +290,11 @@ class ImportCallers:
                     if len(seen) >= 256:
                         self.reasons.add('reexport_budget')
                         return
-                    seen.add((file, public))
+                    seen.add(identity)
                     step = {'file_path': file, 'line': export_line, 'source_name': key.decode('utf8'),
                             'export_name': public.decode('utf8')}
                     if stmt.type == 'import_statement':
                         step.update(import_line=line, local_name=ref.text.decode('utf8'))
-                    pending.append((file, {public: names[key]}, [step, *via], resolution))
+                        if next_member:
+                            step['members'] = list(next_member[0])
+                    pending.append((file, {public: names[key]}, [step, *via], resolution, next_member))

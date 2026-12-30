@@ -312,6 +312,7 @@ class _References(dict):
         self._bindings = {}
         self.methods = {}
         self.calls = {}
+        self.suspensions = {}
         self.dispatch_limited = False
 
     def bindings(self, name, deadline):
@@ -357,6 +358,10 @@ def _scan_references(root, deadline, *, wanted=None, outgoing=False):
         kind = node.type
         if kind in _SCOPES:
             scopes += (node,)
+        if kind == 'await_expression':
+            # The awaited expression itself is evaluated before control is yielded.
+            owner = _function_scope(scopes, node)
+            references.suspensions[owner] = min(node.end_byte, references.suspensions.get(owner, node.end_byte))
         if outgoing and kind == 'call_expression':
             args = node.child_by_field_name('arguments')
             if args and args.type == 'arguments':
@@ -436,19 +441,39 @@ def _direct_calls(scan, wanted, candidate, deadline, *, exact=None, callbacks=No
 def _chain_calls(scan, wanted, candidate, deadline, *, exact=None, imported=None, target_only=False):
     """Resolve registrations against the same binding, separately from actual calls."""
     callbacks = []
-    direct, status = _direct_calls(scan, wanted, candidate, deadline, exact=exact,
-                                   callbacks=None if target_only else callbacks)
+    # A standalone qualified query can lack the declaration metadata supplied by code_context.
+    direct = None
+    if (scan and candidate and not exact and not candidate.get('kind') and
+            (candidate.get('object_name') or '.' in (candidate.get('qualified_name') or ''))):
+        direct = method_target(scan[0], wanted, candidate, exact)
+    if direct:
+        status = 'candidate' if scan[1] else 'lexical'
+    else:
+        # An imported receiver is not its method. Only follow an alias of that method.
+        direct, status = _direct_calls(scan, wanted, candidate, deadline, exact=exact,
+                                       callbacks=None if target_only or imported else callbacks)
     if not direct and status == 'target_not_found':
         direct = method_target(scan[0], wanted, candidate, exact)
         if direct:
             status = 'candidate' if scan[1] else 'lexical'
     if not direct or target_only:
         return direct, status
+    alias_args = []
     try:
-        calls, exports = dispatch_calls(scan[0], direct[1], deadline, imported=imported)
+        calls, exports = dispatch_calls(scan[0], direct[1], deadline, imported=imported, callback_refs=alias_args)
     except TimeoutError:
         scan[0].dispatch_limited = True
         calls, exports = [], []
+    if alias_args:
+        receivers = {}
+        for node in alias_args:
+            if time.monotonic() >= deadline:
+                scan[0].dispatch_limited = True
+                break
+            if edge := registration(node, scan, deadline, bindings=receivers):
+                callbacks.append(edge)
+        # Keep the two slots of then(success, failure) distinct and in source order.
+        callbacks.sort(key=lambda edge: (edge[0].start_byte, edge[2]['position']))
     return (*direct, callbacks, calls, exports), status
 
 
@@ -647,23 +672,24 @@ def _caller_chains(scan, path, name, target, cache, deadline, max_depth, max_pat
             if imports and local:
                 if key not in imported:
                     calls, handlers = [], []
-                    edges = imports.callers(file, local[0], names[0].encode('utf8'))
-                    if local[5]:
-                        edges = chain(edges, imports.object_callers(file, local[5]))
+                    edges = imports.callers(file, local[0], names[0].encode('utf8'), objects=local[5])
                     for edge in edges:
-                        if 'callback' in edge[-1]:
-                            if len(handlers) <= max_paths:
-                                handlers.append(edge)
-                        else:
-                            calls.append(edge)
-                            if len(calls) > max_paths:
-                                break
+                        # Dynamic keys may only become known after following the caller.
+                        # Bound candidates by work left, and count paths after flow.enrich.
+                        if len(calls) + len(handlers) >= remaining:
+                            reasons.add('visit_limit')
+                            break
+                        if time.monotonic() >= deadline:
+                            reasons.add('time_budget')
+                            break
+                        bucket = handlers if 'callback' in edge[-1] else calls
+                        bucket.append(edge)
                     imported[key] = calls, handlers
                 remote, handlers = imported[key]
                 registrations.extend(handlers)
             if local:
                 registrations.extend((file, call, owner, binding, {'callback': info})
-                                     for call, owner, info in local[3][:max_paths+1])
+                                     for call, owner, info in local[3][:remaining+1])
             if not local:
                 stop = binding
             elif not local[2] and not remote and not local[4]:
@@ -731,7 +757,10 @@ def _caller_chains(scan, path, name, target, cache, deadline, max_depth, max_pat
                     cache[(source, owner)] = ((stmt, owner, (), (), (), ()), 'lexical')
                     caller, reason = '<default>', None
                 if names[0] == '<default>' and 'local_name' in evidence:
-                    labels = [evidence['local_name'], *names[1:]]
+                    # A wrapper imports the anonymous function; the page imports the object.
+                    wrapper = next((item for item in reversed(evidence.get('reexports', ()))
+                                    if 'members' in item), evidence)
+                    labels = [wrapper['local_name'], *names[1:]]
             if binding == 'candidate' or edge == 'candidate':
                 reason = 'candidate'
             elif (source, owner) in ancestors:
