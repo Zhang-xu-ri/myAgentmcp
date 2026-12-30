@@ -6,7 +6,6 @@ import time
 from .client_arguments import _inactive_arms, match_conditions
 from .client_conditions import call_conditions
 from .client_parameters import _properties
-from .javascript_callers import _binding_scope, _function_scope
 from .javascript_parameters import _items, parameters
 
 
@@ -120,38 +119,10 @@ def _forward(outputs):
 class _Flow:
     def __init__(self, scans, deadline):
         self.scans, self.deadline = scans, deadline
-        self.bindings, self.signatures, self.guards = {}, {}, {}
-
-    def _references(self, file, name):
-        """Resolve a spelling once against the scopes recorded in the original scan."""
-        key = file, name
-        if key not in self.bindings:
-            refs = self.scans[file][0].get(name, ())
-            declarations, uses, writes = {}, {}, set()
-            for node, scopes in refs:
-                if time.monotonic() >= self.deadline:
-                    raise TimeoutError
-                scope = _binding_scope(node, scopes)
-                if scope == 'write':
-                    writes.add(node)
-                elif scope is not None:
-                    declarations[scope] = node if scope not in declarations else None
-            groups = {}
-            for node, scopes in refs:
-                scope = next((s for s in reversed(scopes) if s in declarations), None)
-                decl = declarations.get(scope)
-                if decl is not None and node != decl:
-                    owner = _function_scope(scopes)
-                    # Call sites use None for module scope, including module-level guards.
-                    if owner and owner.type == 'program':
-                        owner = None
-                    groups.setdefault(decl, []).append((node, owner, node in writes))
-                    uses[node] = decl
-            self.bindings[key] = uses, groups
-        return self.bindings[key]
+        self.signatures, self.guards = {}, {}
 
     def _binding(self, node, root):
-        uses, groups = self._references(self.file, node.text)
+        uses, groups = self.scans[self.file][0].bindings(node.text, self.deadline)
         decl = uses.get(node)
         if not decl:
             return None
@@ -261,6 +232,28 @@ class _Flow:
             if values:
                 site['argument_values'] = values
 
+    def _dispatch(self, site, certain):
+        # The same actions[key]() site can have a different key on every incoming path.
+        info = site['dispatch'] = site['dispatch'].copy()
+        if not certain or info.get('reason'):
+            info['resolution'] = 'candidate'
+            return
+        if info['kind'] != 'dynamic':
+            return
+        member = self.call.child_by_field_name('function')
+        while member.type in _WRAPPERS:
+            member = member.named_child(0)
+        key = member.child_by_field_name('index')
+        self.remaining, self.cutoff = 96, key.end_byte
+        value = self._read(key, key).get('value')
+        if key.type in ('identifier', 'member_expression'):
+            self.controls.add(key)  # actions[opts.mode](opts.file) only reads opts.mode.
+        if isinstance(value, str) and self.remaining >= 0:
+            info['key_value'] = value
+            info['resolution'] = 'lexical' if value in info['keys'] else 'excluded'
+        elif 'key_value' not in info:
+            info['reason'] = 'unknown_key'
+
     def _hop(self, step, inputs, certain, site):
         self.file, self.owner, self.call, destination, fn = step
         self.inputs = inputs
@@ -275,6 +268,9 @@ class _Flow:
                               for ref, _ in self.scans[self.file][0].get(b'arguments', ())):
             self.inputs = {}
         self._branch(site, certain)
+        if 'dispatch' in site:
+            self._dispatch(site, certain)
+            certain = site['dispatch']['resolution'] == 'lexical'
         self.remaining, self.cutoff = 96, self.call.end_byte
         if fn not in self.signatures:
             self.signatures[fn] = _signature(fn)
@@ -326,15 +322,33 @@ class _Flow:
             return [], {}, True
         return rows, outputs, self.remaining < 0
 
+    def enrich(self, path, steps):
+        try:
+            return self.attach(path, steps)
+        except TimeoutError:
+            path['parameter_flow_truncated'] = True
+            path['branch_match'] = 'unknown'
+            if any('dispatch' in site for site in path['sites']):
+                path['resolution'] = 'candidate'
+            return True
+
     def attach(self, path, steps):
         # Cache declarations globally for this request, but never share values between paths.
         inputs, flow = {}, []
+        certain = path['stop_reason'] != 'candidate'
         for index, step in enumerate(steps):
             if time.monotonic() >= self.deadline:
                 raise TimeoutError
             # Paths with a shared suffix also share site dictionaries until this point.
             site = path['sites'][index] = path['sites'][index].copy()
-            rows, inputs, limited = self._hop(step, inputs, path['stop_reason'] != 'candidate', site)
+            rows, inputs, limited = self._hop(step, inputs, certain, site)
+            if 'dispatch' in site:
+                resolution = site['dispatch']['resolution']
+                if resolution == 'excluded':
+                    return False
+                if resolution == 'candidate':
+                    path['resolution'] = 'candidate'
+                    certain = False
             flow.append({'caller': path['functions'][index], 'callee': path['functions'][index+1],
                          'arguments': rows})
             if limited:
@@ -342,20 +356,17 @@ class _Flow:
         if any(hop['arguments'] for hop in flow):
             path['parameter_flow'] = flow
         matches = {s['branch_match'] for s in path['sites'] if 'branch_match' in s}
-        if any('callback' in s for s in path['sites']):
+        if (matches and not certain) or any('callback' in s for s in path['sites']):
             # A reachable registration does not prove the handler will run.
             matches.add('unknown')
         if matches:
             path['branch_match'] = ('excluded' if 'excluded' in matches else
                                     'unknown' if 'unknown' in matches else 'matched')
+        return True
 
 
 def attach_argument_flows(traces, scans, deadline):
     """Enrich selected paths only, after caller navigation has finished."""
     flow = _Flow(scans, deadline)
     for path, steps in traces:
-        try:
-            flow.attach(path, steps)
-        except TimeoutError:
-            path['parameter_flow_truncated'] = True
-            path['branch_match'] = 'unknown'
+        flow.enrich(path, steps)

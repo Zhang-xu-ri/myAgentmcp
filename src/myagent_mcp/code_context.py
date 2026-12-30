@@ -1266,6 +1266,10 @@ def _resolve_source_target(engine, packet, path, digest, line, symbol, declarati
     """Share current-file selection and binding checks across source readers."""
     lookup = _lookup_spelling(path, symbol)
     target = _select_target(declarations, line, lookup)
+    if lookup and '.' in lookup and (not target or target.get('kind') == 'method'):
+        from .javascript_dispatch import object_method_target
+        # A synthesized module.method name can collide with an explicit object.method.
+        target = object_method_target(packet, path, digest, lookup, engine.index.tree_sitter, deadline) or target
     if not target and lookup and path.endswith(('.ts','.tsx','.mts','.cts')):
         from .javascript_methods import overload_target
         target = overload_target(packet,path,lookup,declarations,engine.index.tree_sitter,deadline)
@@ -1610,6 +1614,12 @@ def build_code_context(engine, path: str, *, line: int, symbol: str | None,
         verify_go_function_spans(declarations, packet.texts[path], deadline,
                                  source_path=path, source_hash=digest)
     target = _select_target(declarations, line, lookup, declarations_limited)
+    object_fallback = None
+    if (not declarations_limited and lookup and '.' in lookup
+            and (not target or target.get('kind') == 'method')):
+        from .javascript_dispatch import object_method_target
+        object_fallback = object_method_target(packet, path, digest, lookup, engine.index.tree_sitter, deadline)
+        target = object_fallback or target
     if not target and lookup and not declarations_limited and path.endswith(('.ts','.tsx','.mts','.cts')):
         from .javascript_methods import overload_target
         target = overload_target(packet,path,lookup,declarations,engine.index.tree_sitter,deadline)
@@ -1626,14 +1636,14 @@ def build_code_context(engine, path: str, *, line: int, symbol: str | None,
                                      source_path=path, source_hash=digest)
     from .target_candidates import add_target_candidates
     choices = add_target_candidates(packet, path, lookup, target, declarations, limited=declarations_limited)
-    _add_target(packet, path, line, digest, target, indexed=True, include_related=bool(max_related), declarations=same_file)
+    _add_target(packet, path, line, digest, target, indexed=not object_fallback, include_related=bool(max_related), declarations=same_file)
     flow = _completion_navigation(engine, packet, path, digest, target, same_file,
                                   line=line, max_chars=max_chars, max_related=max_related, deadline=deadline)
 
     related, unresolved = [], []
     relation_counts = {'incoming_sample': 0, 'outgoing_sample': 0}
     relationship_limit_reached = False
-    if target and time.monotonic() < deadline and max_related:
+    if target and not object_fallback and time.monotonic() < deadline and max_related:
         identity = str(target['qualified_name'])
         for direction in ('outgoing', 'incoming'):
             if time.monotonic() >= deadline:
@@ -1778,7 +1788,8 @@ def build_code_context(engine, path: str, *, line: int, symbol: str | None,
             'scope':'With max_related=0, helper/caller/test retrieval is disabled. Complete target source '
                     'does not establish compatibility with callers; inspect them or execute checks before that claim.'},
         'target_symbol': target['qualified_name'] if target else None,
-        'target_resolution': 'unique_in_file_index' if target else 'not_resolved',
+        'target_resolution': ('unique_in_current_file' if object_fallback else
+                              'unique_in_file_index' if target else 'not_resolved'),
         **({'target_candidates':choices} if choices else {}),
         'target_coverage': _target_coverage(packet, path, target, max_chars),
         'syntax_flow': flow,

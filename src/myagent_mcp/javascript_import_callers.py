@@ -130,30 +130,32 @@ class ImportCallers:
             self.reasons.add('read_error')
         return sources
 
-    def _matches(self, file, module, path, spellings):
+    def module_paths(self, file, module, spellings=None):
+        """Resolve one import. Reverse lookup can first reject unrelated spellings."""
         if module in ('.', '..'):
             module += '/'
         if module.startswith(('./', '../')):
             base = posixpath.normpath(posixpath.join(posixpath.dirname(file), module))
-            if base not in spellings:
-                return False
+            if spellings is not None and base not in spellings:
+                return []
             if base == '.':
                 module = posixpath.join(module, 'index')
-            return local_import_paths(self.packet, file, module, deadline=self.deadline, emitted=True) == [path]
+            return local_import_paths(self.packet, file, module, deadline=self.deadline, emitted=True)
         if not self.packet.resolve_path_aliases:
-            return False
+            return []
         # Files in the same directory share the same nearest config and its extends.
         directory = posixpath.dirname(file)
         if directory not in self.aliases:
             if len(self.aliases) >= 8:
                 self.reasons.add('alias_budget')
-                return False
+                return []
             self.aliases[directory] = source_aliases(self.packet, file, self.deadline)
         resolver = self.aliases[directory]
-        if not resolver or resolver.resolve(file, module) != path:
-            return False
+        path = resolver and resolver.resolve(file, module)
+        if not path or (spellings is not None and path not in spellings):
+            return []
         self.packet.alias_configurations.update(resolver.used.get(file, ()))
-        return True
+        return [path]
 
     def _imports(self, path, exports):
         if self.sources is None:
@@ -194,7 +196,7 @@ class ImportCallers:
                     return
                 items = _named_exports(stmt) if stmt.type == 'export_statement' else javascript_import_bindings(stmt)
                 bindings = [(key, ref) for key, ref in items if key in exports]
-                if not bindings or not self._matches(file, module, path, spellings):
+                if not bindings or self.module_paths(file, module, spellings) != [path]:
                     continue
                 try:
                     self.packet.read(file)
@@ -207,7 +209,15 @@ class ImportCallers:
                 for exported, ref in bindings:
                     yield file, exported, ref, stmt
 
-    def callers(self, path, statement, name):
+    def object_callers(self, path, objects):
+        """Follow an exported object by its own name, carrying the target property."""
+        for decl, key, table, unstable in objects:
+            statement = decl.parent.parent
+            if statement.parent.type == 'export_statement':
+                statement = statement.parent
+            yield from self.callers(path, statement, decl.text, member=(key, table, unstable))
+
+    def callers(self, path, statement, name, *, member=None):
         """Follow named module bindings without adding a function call for a re-export."""
         exports = _exports(statement, name)
         if not exports:
@@ -227,7 +237,8 @@ class ImportCallers:
                 else:
                     if file not in self.scans:
                         self.scans[file] = js._scan_references(self.roots[file], self.deadline)
-                    direct, status = js._chain_calls(self.scans[file], ref.text, None, self.deadline, exact=ref)
+                    direct, status = js._chain_calls(self.scans[file], ref.text, None, self.deadline, exact=ref,
+                                                     imported=member[:2] if member else None)
                     if not direct:
                         self.reasons.add('time_budget' if time.monotonic() >= self.deadline else status)
                         continue
@@ -237,10 +248,17 @@ class ImportCallers:
                                'export_name': key.decode('utf8'), 'export_line': names[key]}
                     if via:
                         details['reexports'] = via
-                    for call, owner in direct[2]:
-                        yield file, call, owner, resolution, details
-                    for call, owner, callback in direct[3]:
-                        yield file, call, owner, resolution, {**details, 'callback': callback}
+                    if self.scans[file][0].dispatch_limited:
+                        self.reasons.add('dispatch_budget')
+                    if not member:
+                        for call, owner in direct[2]:
+                            yield file, call, owner, resolution, details
+                        for call, owner, callback in direct[3]:
+                            yield file, call, owner, resolution, {**details, 'callback': callback}
+                    for call, owner, dispatch in direct[4]:
+                        if member and member[2]:
+                            dispatch.update(resolution='candidate', reason='unstable_binding')
+                        yield file, call, owner, resolution, {**details, 'dispatch': dispatch}
                     forwarded = _exports(stmt, ref.text)
 
                 for public, export_line in forwarded.items():
