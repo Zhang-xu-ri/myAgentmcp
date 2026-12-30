@@ -544,9 +544,9 @@ def test_index_and_configured_imports_reach_compact_and_full_views(js, tmp_path)
 
     files = {
         'tsconfig.json': '{"compilerOptions":{"paths":{"@/*":["src/*"]}}}',
-        'src/api/index.ts': 'export function uploadFile() {}',
-        'src/api/service.ts': "import {uploadFile} from './'; export const check = () => uploadFile()",
-        'src/page.ts': "import {check} from '@/api/service'; function submit() { check() }",
+        'src/api/index.ts': 'export function uploadFile(type: boolean, fileId: number) {}',
+        'src/api/service.ts': "import {uploadFile} from './'; export const check = (id, flag) => uploadFile(flag, id)",
+        'src/page.ts': "import {check} from '@/api/service'; function submit() { check(100, true) }",
     }
     for path, text in files.items():
         file = tmp_path / path
@@ -562,6 +562,9 @@ def test_index_and_configured_imports_reach_compact_and_full_views(js, tmp_path)
 
         full = read(response_detail='full')['test_evidence']['javascript_cross_file_chains']
         assert [p['functions'] for p in full['paths']] == [['submit', 'check', 'uploadFile']]
+        rows = full['paths'][0]['parameter_flow'][-1]['arguments']
+        assert [(row['parameter'], row['value']) for row in rows] == [('type', True), ('fileId', 100)]
+        assert rows[1]['origin']['file_path'] == 'src/page.ts'
         assert read()['test_search']['javascript_cross_file_chains'] == full
         engine.index.refresh()
         engine.guard.baseline_fingerprint = engine.index.index_fingerprint()
@@ -815,3 +818,234 @@ def test_expired_cross_file_scan_has_a_reason_without_inventing_file_counts(js, 
     cross = _cross_context(js, {'api.ts': 'export function uploadFile() {}'})['javascript_cross_file_chains']
     assert cross['truncated_reasons'] == ['time_budget'] and cross['truncated']
     assert cross['files_scanned'] == cross['files_skipped'] == 0
+
+
+def _argument_rows(path, hop=-1):
+    return {a['parameter']: a for a in path['parameter_flow'][hop]['arguments']}
+
+
+@pytest.mark.parametrize('path', ['api.js', 'api.ts'])
+def test_parameter_flow_tracks_positions_across_renames_and_reordering(js, path):
+    source = """function uploadFile(type, fileId) {}
+function check(id, ordinary) { uploadFile(ordinary, id) }
+function submit() { check(100, true) }"""
+    [chain] = _chains(js, source, path=path)['paths']
+    assert [(h['caller'], h['callee']) for h in chain['parameter_flow']] == [
+        ('submit', 'check'), ('check', 'uploadFile')]
+    rows = _argument_rows(chain)
+    assert [(p['position'], p['expression'], p['value']) for p in rows.values()] == [
+        (1, 'ordinary', True), (2, 'id', 100)]
+    assert rows['fileId']['origin'] == {'file_path': path, 'line': 3, 'column': 26}
+    assert _argument_rows(chain, 0)['id']['value'] == 100
+
+
+def test_parameter_flow_separates_sibling_paths_and_shared_call_sites(js):
+    source = """function uploadFile(data) {}
+const check = opts => uploadFile(opts)
+function submit() { check({id: 1, ordinary: true}); check({id: 2, ordinary: false}) }
+function retry() { check({id: 0, ordinary: null}) }"""
+    paths = _chains(js, source)['paths']
+    assert len(paths) == 3
+    for chain, expected in zip(paths, [(1, True), (2, False), (0, None)]):
+        row = _argument_rows(chain)['data']
+        assert row['status'] == 'known'
+        assert (row['fields']['id']['value'], row['fields']['ordinary']['value']) == expected
+        assert row['fields']['ordinary']['status'] == 'known'
+
+
+def test_parameter_flow_tracks_nested_local_payloads_and_unknown_fields(js):
+    source = """function uploadFile(params) {}
+function check(opts) {
+  const payload = {fileId: opts.file.id, mode: opts.mode, name: readName()}
+  uploadFile(payload)
+}
+function submit() {
+  const id = 42
+  const mode = 'init'
+  const input = {file: {id}, mode}
+  check(input)
+}"""
+    [path] = _chains(js, source)['paths']
+    row = _argument_rows(path)['params']
+    assert row['status'] == 'partial' and row['expression'] == 'payload'
+    assert row['fields']['fileId']['value'] == 42 and row['fields']['fileId']['origin']['line'] == 7
+    assert row['fields']['mode']['value'] == 'init'
+    assert row['fields']['name']['status'] == 'unknown' and 'value' not in row['fields']['name']
+
+
+def test_parameter_flow_across_default_alias_and_reexport(js):
+    cross = _cross_context(js, {
+        'api.ts': 'export function uploadFile(id: number, flag: boolean) {}',
+        'index.ts': "export {uploadFile as save} from './api'",
+        'service.ts': """import {save as store} from './index'
+export default (data: Options) => store(data.id, data.ordinary)""",
+        'page.js': """import check from './service'
+function submit() { const id = 17; check({id, ordinary: false}) }""",
+    })['javascript_cross_file_chains']
+    [path] = cross['paths']
+    assert path['functions'] == ['submit', 'check', 'uploadFile']
+    assert len(path['parameter_flow']) == len(path['sites']) == 2
+    rows = _argument_rows(path)
+    assert rows['id']['value'] == 17 and rows['flag']['value'] is False
+    assert rows['id']['origin']['file_path'] == 'page.js'
+    assert rows['id']['origin']['line'] == 2
+    assert path['sites'][1]['reexports'][0]['file_path'] == 'index.ts'
+
+
+@pytest.mark.parametrize('middle', [
+    'data.ordinary = false; uploadFile(data)',
+    'adjust(data); uploadFile(data)',
+    'data = read(); uploadFile(data)',
+    'const alias = data; alias.ordinary = false; uploadFile(data)',
+    'const copy = data; data.ordinary = false; uploadFile(copy)',
+    'if (test) { let data = load(); uploadFile(data) }',
+    'const p = {ordinary: true}; p.ordinary = false; uploadFile(p)',
+    'const p = {ordinary: true}; uploadFile(p, adjust(p))',
+    'uploadFile({...data, ordinary: other})',
+    'uploadFile({get ordinary() {return true}})',
+])
+def test_parameter_flow_does_not_invent_values_after_writes_or_escapes(js, middle):
+    source = f"""function uploadFile(params) {{}}
+function check(data) {{ {middle} }}
+function submit() {{ check({{ordinary: true}}) }}"""
+    [path] = _chains(js, source)['paths']
+    row = _argument_rows(path)['params']
+    assert row['status'] == 'unknown' and 'value' not in row and 'fields' not in row
+
+
+def test_parameter_flow_uses_local_shadow_and_keeps_same_name_values_separate(js):
+    [path] = _chains(js, """function uploadFile(id) {}
+function check(id) { if (test) { const id = 7; uploadFile(id) } }
+function submit() { check(12) }""")['paths']
+    assert _argument_rows(path, 0)['id']['value'] == 12
+    assert _argument_rows(path)['id']['value'] == 7
+
+
+def test_parameter_flow_handles_literal_defaults_and_unstable_slots(js):
+    paths = _chains(js, """function uploadFile(a, b = false, c = 'init') {}
+function submit() { uploadFile(0); uploadFile(1, ...xs, true); uploadFile(2, read(), null) }""")['paths']
+    first, spread, dynamic = map(_argument_rows, paths)
+    assert first['a']['value'] == 0 and first['b']['value'] is False and first['c']['value'] == 'init'
+    assert spread['a']['value'] == 1 and spread['b']['status'] == spread['c']['status'] == 'unknown'
+    assert dynamic['b']['status'] == 'unknown' and dynamic['c']['value'] is None
+
+
+def test_parameter_flow_never_confirms_a_candidate(js):
+    [path] = _chains(js, """function uploadFile(id) {}
+uploadFile = mock
+function submit() { uploadFile(123) }""")['paths']
+    row = _argument_rows(path)['id']
+    assert row['expression'] == '123' and row['status'] == 'unknown' and 'value' not in row
+
+
+@pytest.mark.parametrize('args,write', [('v, v', 'a.id = 2'), ('{x: v}, v', 'a.x.id = 2')])
+def test_parameter_flow_shared_objects_are_not_independent(js, args, write):
+    [chain] = _chains(js, f"""function uploadFile(id) {{}}
+function check(a, b) {{ {write}; uploadFile(b.id) }}
+function submit() {{ const v = {{id:1}}; check({args}) }}""")['paths']
+    assert _argument_rows(chain, 0)['b']['fields']['id']['value'] == 1
+    assert _argument_rows(chain)['id']['status'] == 'unknown'
+
+
+def test_parameter_flow_reuses_unchanged_primitives_but_stops_on_assignment(js):
+    chains = _chains(js, """function uploadFile(id) {}
+function check(id) { uploadFile(id); uploadFile(id); id = 9; uploadFile(id) }
+function submit() { check(0) }""")['paths']
+    assert [_argument_rows(path)['id'].get('value') for path in chains] == [0, 0, None]
+
+
+def test_parameter_flow_static_field_reads_into_multiple_locals(js):
+    [path] = _chains(js, """function uploadFile(id, ordinary) {}
+function check(opts) {
+    const flag = opts.ordinary
+    const key = opts.id
+    uploadFile(key, flag)
+}
+function submit() { check({id:14, ordinary:true}) }""")['paths']
+    assert [r['value'] for r in _argument_rows(path).values()] == [14, True]
+
+
+def test_parameter_flow_default_values_use_the_definition_file(js):
+    cross = _cross_context(js, {
+        'api.ts': 'let flag=true;' + ' ' * 80 + "flag=false; export function uploadFile(x=flag, y=0){}",
+        'page.ts': "import {uploadFile} from './api'; uploadFile()",
+    })['javascript_cross_file_chains']
+    [path] = cross['paths']
+    args = _argument_rows(path)
+    assert args['x']['status'] == 'unknown'
+    assert args['y']['value'] == 0 and args['y']['origin']['file_path'] == 'api.ts'
+
+
+def test_parameter_flow_keeps_slots_around_types_and_destructuring(js):
+    [chain] = _chains(js, """function uploadFile(this: Client, {id}: File, mode: string, ...rest: string[]) {}
+function submit() { uploadFile({id: 9}, 'init', 'a', 'b') }""")['paths']
+    rows = chain['parameter_flow'][0]['arguments']
+    assert [r['status'] for r in rows] == ['unknown', 'known', 'unknown']
+    assert (rows[1]['parameter'], rows[1]['position'], rows[1]['value']) == ('mode', 2, 'init')
+
+
+def test_parameter_flow_limits_nested_output_without_losing_the_path(js):
+    import json
+
+    fields = ','.join(f'key{i}: x' for i in range(12))
+    [path] = _chains(js, f"""function uploadFile(data) {{}}
+function a(x) {{uploadFile({{{fields}}})}}
+function b(x) {{a({{{fields}}})}}
+function c(x) {{b({{{fields}}})}}
+function submit() {{ c({{id:42}}) }}""")['paths']
+    assert path['functions'] == ['submit', 'c', 'b', 'a', 'uploadFile']
+    assert len(json.dumps(path)) < 20000
+
+
+def test_parameter_flow_preserves_local_alias_source_and_uses_one_scan(js, monkeypatch):
+    from myagent_mcp import javascript_callers
+
+    scans = []
+    original = javascript_callers._scan_references
+
+    def count(root, *args, **kwargs):
+        scans.append(root)
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(javascript_callers, '_scan_references', count)
+    [path] = _chains(js, """function uploadFile(params) {}
+function check(id) {
+  const fileId = id
+  const data = { fileId, source: 'page' }
+  uploadFile(data)
+}
+function submit() { check(100) }""")['paths']
+    assert len(scans) == 1
+    fields = _argument_rows(path)['params']['fields']
+    assert fields['fileId']['value'] == 100 and fields['fileId']['origin']['line'] == 7
+    assert fields['fileId']['expression'] == 'fileId' and fields['source']['value'] == 'page'
+
+
+def test_parameter_flow_reports_target_scan_omissions(js):
+    source = 'function uploadFile(id) {}\n' + 'noop();' * 5100
+    evidence = _cross_context(js, {'api.ts': source})
+    chains = evidence['javascript_same_file_chains']
+    assert chains['truncated_reasons'] == ['time_or_node_budget'] and not chains['paths']
+
+
+def test_parameter_flow_cross_file_timeout_retains_resolved_call(js, monkeypatch):
+    from types import SimpleNamespace
+    from myagent_mcp import javascript_callers, javascript_import_callers
+
+    original = javascript_import_callers.ImportCallers.callers
+
+    def slow(self, *args, **kwargs):
+        for edge in original(self, *args, **kwargs):
+            yield edge
+            clock = SimpleNamespace(monotonic=lambda: time.monotonic()+1)
+            monkeypatch.setattr(javascript_callers, 'time', clock)
+
+    monkeypatch.setattr(javascript_import_callers.ImportCallers, 'callers', slow)
+    evidence = _cross_context(js, {
+        'api.ts': 'export function uploadFile(id) {}',
+        'page.ts': "import {uploadFile} from './api'; function submit() { uploadFile(12) }",
+    })
+    cross = evidence['javascript_cross_file_chains']
+    [path] = cross['paths']
+    assert path['functions'] == ['submit', 'uploadFile'] and 'time_budget' in cross['truncated_reasons']
+    assert _argument_rows(path)['id']['value'] == 12

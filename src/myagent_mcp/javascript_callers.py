@@ -316,7 +316,8 @@ def _scan_references(root, deadline, *, wanted=None):
             scopes += (node,)
         if kind == 'with_statement':
             uncertain = True
-        if kind in ('identifier', 'shorthand_property_identifier_pattern', 'type_identifier'):
+        if kind in ('identifier', 'shorthand_property_identifier_pattern', 'shorthand_property_identifier',
+                    'type_identifier'):
             name = node.text
             if name == b'eval' or b'\\' in name:
                 uncertain = True
@@ -531,13 +532,13 @@ def _anonymous_default(owner):
         return stmt
 
 
-def _caller_chains(scan, path, name, target, cache, deadline, max_depth, max_paths, *, imports=None):
+def _caller_chains(scan, path, name, target, cache, deadline, max_depth, max_paths, traces, *, imports=None):
     """Share exact lookups across paths, but detect cycles only on the active path."""
     paths, imported = [], {}
     reasons = imports.reasons if imports else set()
     remaining = 256
 
-    def visit(file, fn, ancestors, names, sites, stop=None):
+    def visit(file, fn, ancestors, names, sites, steps, stop=None):
         nonlocal remaining
         remaining -= 1
         if remaining < 0:
@@ -545,7 +546,10 @@ def _caller_chains(scan, path, name, target, cache, deadline, max_depth, max_pat
             return False
         if time.monotonic() >= deadline:
             reasons.add('time_budget')
-            return False
+            if not sites:
+                return False
+            # An edge may have been resolved before another import exhausted the budget.
+            stop = stop or 'time_budget'
         key = (file, fn)
         remote = ()
         if not stop:
@@ -565,18 +569,17 @@ def _caller_chains(scan, path, name, target, cache, deadline, max_depth, max_pat
             elif len(sites) >= max_depth:
                 stop = 'depth_limit'
         if stop:
+            if stop in ('depth_limit', 'time_or_node_budget'):
+                reasons.add(stop)
             if imports and not any('import_line' in s for s in sites):
-                if stop == 'time_or_node_budget' or (remote and stop == 'depth_limit'):
-                    reasons.add(stop)
-                return True
+                return stop != 'time_budget'
             if len(paths) >= max_paths:
                 reasons.add('path_limit')
                 return False
-            if stop in ('depth_limit', 'time_or_node_budget'):
-                reasons.add(stop)
             paths.append({'functions': names, 'sites': sites, 'stop_reason': stop,
                           'resolution': 'candidate' if stop == 'candidate' else 'lexical'})
-            return stop != 'time_or_node_budget'
+            traces.append((paths[-1], steps))
+            return stop not in ('time_or_node_budget', 'time_budget')
 
         ancestors = (*ancestors, key)
         nearby = ((file, call, owner, binding, {}) for call, owner in local[2])
@@ -596,11 +599,12 @@ def _caller_chains(scan, path, name, target, cache, deadline, max_depth, max_pat
                 reason = 'candidate'
             elif (source, owner) in ancestors:
                 reason = 'cycle'
-            if not visit(source, owner, ancestors, [caller, *labels], [site, *sites], reason):
+            step = (source, owner, call, file, fn)
+            if not visit(source, owner, ancestors, [caller, *labels], [site, *sites], [step, *steps], reason):
                 return False
         return True
 
-    visit(path, target, (), [name], [])
+    visit(path, target, (), [name], [], [])
     if time.monotonic() >= deadline:
         reasons.add('time_budget')
     return {'file_path': path, 'paths': paths, 'max_depth': max_depth,
@@ -618,20 +622,30 @@ def javascript_same_file_callers(source: str, path: str, target: dict, *, runtim
     """
     if trees is None and packet is not None:
         trees = packet.js_binding_trees
+    trace = max_depth > 1 and max_paths > 0
+
+    def incomplete(reason, callers=()):
+        result = {'callers': list(callers), 'status': reason}
+        if trace and reason in ('time_or_node_budget', 'parse_budget', 'parser_unavailable', 'syntax_error'):
+            result['chains'] = {'file_path': path, 'paths': [], 'max_depth': min(max_depth, 8),
+                                'truncated': True, 'truncated_reasons': [reason],
+                                'files_scanned': int(bool(root)), 'files_skipped': int(not root),
+                                'navigation_only': True, 'identity_unverified': True}
+        return result
+
     root, status = _source_tree(source, path, runtime, deadline, trees)
     if not root or not target or not target.get('name'):
-        return {'callers': [], 'status': status if not root else 'target_not_found'}
+        return incomplete(status if not root else 'target_not_found')
     wanted = target['name'].encode('utf8')
-    trace = max_depth > 1 and max_paths > 0
     scan = _scan_references(root, deadline, wanted=None if trace else wanted)
     direct, resolution = _direct_calls(scan, wanted, target, deadline)
     if not direct:
-        return {'callers': [], 'status': resolution}
+        return incomplete(resolution)
     _, fn, calls = direct
     callers = {}
     for call, owner in calls:
         if time.monotonic() >= deadline:
-            return {'callers': list(callers.values()), 'status': 'time_or_node_budget'}
+            return incomplete('time_or_node_budget', callers.values())
         if owner is None or owner == fn or owner in callers:
             continue
         label = _caller_label(owner)
@@ -650,15 +664,20 @@ def javascript_same_file_callers(source: str, path: str, target: dict, *, runtim
             break
     result = {'callers': list(callers.values()), 'status': 'bounded'}
     if trace:
+        traces, scans = [], {path: scan}
         cache = {(path, fn): (direct, resolution)}
         depth, limit = min(max_depth, 8), min(max_paths, 8)
         if calls:
-            result['chains'] = _caller_chains(scan, path, target['name'], fn, cache, deadline, depth, limit)
+            result['chains'] = _caller_chains(scan, path, target['name'], fn, cache, deadline, depth, limit, traces)
         if packet is not None:
             from .javascript_import_callers import ImportCallers
             cutoff = min(deadline, time.monotonic() + 0.25)
             imports = ImportCallers(packet, runtime, cutoff, path, scan)
-            cross = _caller_chains(scan, path, target['name'], fn, cache, cutoff, depth, limit, imports=imports)
+            cross = _caller_chains(scan, path, target['name'], fn, cache, cutoff, depth, limit, traces, imports=imports)
+            scans = imports.scans
             if cross['paths'] or cross['truncated']:
                 result['cross_file_chains'] = cross
+        if traces:
+            from .javascript_arguments import attach_argument_flows
+            attach_argument_flows(traces, scans, deadline)
     return result

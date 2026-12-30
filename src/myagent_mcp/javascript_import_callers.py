@@ -166,7 +166,9 @@ class ImportCallers:
         if source.stem == 'index':
             spellings.add(str(source.parent))
         names = tuple(name.decode('utf8') for name in exports)
-        for file, text in sorted(self.sources.items(), key=lambda row: (source.stem not in row[1], row[0])):
+        # Directory imports usually name the folder, even when the exported function is anonymous.
+        hint = source.parent.name if source.stem == 'index' else source.stem
+        for file, text in sorted(self.sources.items(), key=lambda row: (hint not in row[1], row[0])):
             if time.monotonic() >= self.deadline:
                 self.reasons.add('time_budget')
                 return
