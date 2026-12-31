@@ -213,8 +213,8 @@ class ImportCallers:
         """Group properties of the same binding so one dynamic call remains one site."""
         grouped = {}
         for decl, key, table, unstable in objects:
-            grouped.setdefault((decl, table, unstable), []).append(key)
-        for (decl, table, unstable), keys in grouped.items():
+            grouped.setdefault((decl, table), {})[key] = unstable
+        for (decl, table), keys in grouped.items():
             if time.monotonic() >= self.deadline:
                 self.reasons.add('time_budget')
                 return
@@ -225,7 +225,7 @@ class ImportCallers:
                 if statement.parent.type == 'export_statement':
                     statement = statement.parent
             for public, line in _exports(statement, decl.text).items():
-                yield public, line, (tuple(keys), table, unstable)
+                yield public, line, (tuple(keys), table, tuple(k for k in keys if keys[k]))
 
     def callers(self, path, statement, name, *, objects=()):
         """Follow named module bindings without adding a function call for a re-export."""

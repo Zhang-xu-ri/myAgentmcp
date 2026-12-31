@@ -3,7 +3,7 @@ import time
 from collections import deque
 
 from .client_conditions import call_conditions
-from .javascript_callbacks import _outer
+from .javascript_callbacks import _outer, _unwrap
 from .javascript_flow import CALLABLES
 from .javascript_parameters import _items
 
@@ -26,7 +26,8 @@ def _declarator(value):
 
 
 def _property(fn):
-    return fn.parent if fn.parent.type == 'pair' else fn
+    parent = _outer(fn).parent
+    return parent if parent.type == 'pair' else fn
 
 
 def _accessor(node):
@@ -52,7 +53,7 @@ def object_method_target(packet, path, digest, lookup, runtime, deadline):
         if not stmt or stmt.type not in ('lexical_declaration', 'variable_declaration'):
             continue
         for decl in _items(stmt):
-            binding, obj = decl.child_by_field_name('name'), decl.child_by_field_name('value')
+            binding, obj = decl.child_by_field_name('name'), _unwrap(decl.child_by_field_name('value'))
             if not binding or binding.text != receiver.encode() or not obj or obj.type != 'object':
                 continue
             if obj.named_child_count > 64:
@@ -61,8 +62,8 @@ def object_method_target(packet, path, digest, lookup, runtime, deadline):
                 key = prop.child_by_field_name('name') or prop.child_by_field_name('key')
                 if _key(key) != name:
                     continue
-                fn = prop.child_by_field_name('value') if prop.type == 'pair' else prop
-                if not fn or fn.type not in CALLABLES or _accessor(prop):
+                fn = _unwrap(prop.child_by_field_name('value')) if prop.type == 'pair' else prop
+                if not fn or fn.type not in CALLABLES | {'identifier'} or _accessor(prop):
                     return
                 matches.append(prop)
     if len(matches) == 1:
@@ -75,6 +76,16 @@ def object_method_target(packet, path, digest, lookup, runtime, deadline):
 
 def method_target(refs, wanted, candidate, exact):
     """Match methods on literal objects, never class methods or unrelated bare functions."""
+    candidate = candidate or {}
+    line = candidate.get('start_line')
+    receiver = candidate.get('object_name')
+    qualified = candidate.get('qualified_name') or ''
+    if not receiver and '.' in qualified:
+        prefix = qualified.rsplit('.', 1)[0]
+        module = (candidate.get('file_path') or '').rsplit('.', 1)[0].replace('/', '.')
+        # A declaration selected by line or short name is qualified by the file, not the object.
+        if not (line and candidate.get('kind') == 'method' and prefix == module):
+            receiver = prefix.rsplit('.', 1)[-1]
     matches = []
     for fn in refs.methods.get(wanted, ()):
         prop = _property(fn)
@@ -84,16 +95,18 @@ def method_target(refs, wanted, candidate, exact):
         if exact is not None:
             if fn != exact:
                 continue
-        elif candidate:
-            line = candidate.get('start_line')
+        else:
             if line and line not in (fn.start_point.row+1, prop.start_point.row+1):
                 continue
-            if candidate.get('object_name') and candidate['object_name'] != decl.text.decode():
+            if receiver and receiver != decl.text.decode():
                 continue
-            qualified = candidate.get('qualified_name') or ''
-            if '.' in qualified and qualified.split('.')[-2] != decl.text.decode() and not candidate.get('object_name'):
+            # A qualified query without a location refers to the module's receiver.
+            if receiver and not line and decl.parent.parent.parent.type not in ('program', 'export_statement'):
                 continue
-        matches.append((decl.parent.parent, fn, []))
+            if fn.type == 'identifier' and not receiver:
+                continue
+        # A property has no independent module export. Follow its receiver's exports only.
+        matches.append((prop, fn, []))
     if len(matches) == 1:
         return matches[0]
 
@@ -106,7 +119,7 @@ def _table(obj):
     for prop in _items(obj):
         if prop.type == 'pair':
             key = _key(prop.child_by_field_name('key'))
-            value = prop.child_by_field_name('value')
+            value = _unwrap(prop.child_by_field_name('value'))
         elif prop.type == 'method_definition':
             key, value = _key(prop.child_by_field_name('name')), prop
         else:
@@ -134,7 +147,10 @@ def _unpack(pattern, key):
 
 def _written(member):
     parent = member.parent
-    return (parent.type in ('assignment_expression', 'augmented_assignment_expression', 'for_in_statement')
+    if parent.type in ('array_pattern', 'rest_pattern', 'pair_pattern'):
+        return True
+    return (parent.type in ('assignment_expression', 'augmented_assignment_expression', 'for_in_statement',
+                            'assignment_pattern')
             and parent.child_by_field_name('left') == member or parent.type == 'update_expression'
             or parent.type == 'unary_expression' and parent.child_by_field_name('operator').text == b'delete')
 
@@ -188,6 +204,21 @@ def _assignment(refs, assignment, deadline):
     return None, None, None
 
 
+def _local_copy(copy, receiver):
+    """A previous invocation may already have changed an outer receiver."""
+    if copy and (copy.parent.type == 'program' or
+                 receiver and receiver.parent.type == 'variable_declarator'
+                 and receiver.parent.parent.parent == copy.parent):
+        return copy
+
+
+def _copied_before(copy, write):
+    """Only compare statements with a known ordering in the same block."""
+    return (copy and write and write.type == 'expression_statement'
+            and copy.parent == write.parent and copy.parent.type in ('program', 'statement_block')
+            and copy.end_byte <= write.start_byte)
+
+
 def dispatch_calls(refs, fn, deadline, *, imported=None, callback_refs=None):
     """Follow only references bound to this declaration. Aliases add no call depth."""
     prop = _property(fn)
@@ -198,16 +229,19 @@ def dispatch_calls(refs, fn, deadline, *, imported=None, callback_refs=None):
         seed = _declarator(prop.parent)
         key = _key(prop.child_by_field_name('key') or prop.child_by_field_name('name'))
         table = prop.parent
-        keys, unstable = (key,), False
+        keys, unstable = (key,), ()
     else:
         seed = (fn if fn.type == 'identifier' else _declarator(fn) or fn.child_by_field_name('name'))
-        keys, table, unstable = (None,), None, False
+        keys, table, unstable = (None,), None, ()
     if not seed:
         return [], []
 
-    pending = deque((seed, key, table, 'member' if key else 'direct', unstable) for key in keys)
+    pending = deque((seed, key, table, 'member' if key else 'direct', False) for key in keys)
     seen, unsafe, tables, found, exports = set(), set(), {}, {}, []
     repacked, writes, captured = {}, {}, {}
+    if unstable:
+        # Writes in the exporting file have no comparable local statement position.
+        writes[table] = dict.fromkeys(unstable)
     callback_uses = []
     remaining = 4096
     while pending:
@@ -241,7 +275,7 @@ def dispatch_calls(refs, fn, deadline, *, imported=None, callback_refs=None):
             parent = value.parent
             # Defer alias callbacks until writes through other receiver aliases are known.
             if kind == 'alias' and not changed and parent.type == 'arguments':
-                callback_uses.append((ref, table))
+                callback_uses.append((ref, table, captured.get(decl)))
                 continue
             dynamic = False
             if key:
@@ -253,16 +287,18 @@ def dispatch_calls(refs, fn, deadline, *, imported=None, callback_refs=None):
                     value = _outer(parent)
                     if _written(value):
                         statement = value.parent.parent
-                        if statement.type == 'expression_statement' and statement.parent.type == 'program':
-                            writes[table] = min(writes.get(table, value.start_byte), value.start_byte)
-                        else:
-                            unsafe.add(table)
+                        changes = writes.setdefault(table, {})
+                        first = changes.setdefault(key, statement)
+                        if first and first.parent != statement.parent:
+                            changes[key] = None
+                        elif first and statement.start_byte < first.start_byte:
+                            changes[key] = statement
                         continue
                     dynamic = selected is None
                 elif (alias := _declarator(value)):
                     if alias.type == 'object_pattern':
                         for name in _unpack(alias, key):
-                            captured[name] = value.parent.parent
+                            captured[name] = key, value.parent.parent
                             pending.append((name, None, table, 'destructured', changed))
                     elif alias.type == 'identifier':
                         pending.append((alias, key, table, 'member', changed))
@@ -289,12 +325,13 @@ def dispatch_calls(refs, fn, deadline, *, imported=None, callback_refs=None):
                         info['candidates'] = dict(list(tables[table][0].items())[:12])
                         if len(tables[table][0]) > 12:
                             info['candidates_truncated'] = True
-                    found[parent] = (owner, table, info)
+                    capture = (key, None) if key else captured.get(decl)
+                    found[parent] = (owner, table, info, capture)
                 if key:
                     found[parent][2]['keys'].append(key)
             elif not dynamic and (alias := _declarator(value)) and alias.type == 'identifier':
                 if key or decl in captured:
-                    captured[alias] = value.parent.parent if key else captured[decl]
+                    captured[alias] = (key, value.parent.parent) if key else captured[decl]
                 pending.append((alias, None, table, 'alias', changed))
             elif parent.type == 'assignment_expression' and parent.child_by_field_name('right') == value:
                 alias, field, obj = _assignment(refs, parent, deadline)
@@ -313,10 +350,18 @@ def dispatch_calls(refs, fn, deadline, *, imported=None, callback_refs=None):
                     pending.append((alias, field, obj, 'member', changed))
     # A receiver alias can reveal a write after its method was already followed into
     # another object. Propagate that uncertainty before publishing calls or exports.
-    # A top-level function value copied before a later property write is independent.
-    for table, first_write in writes.items():
+    def affected_by_writes(table, capture, *, callback=False):
+        changes = writes.get(table, {})
+        if not capture:
+            return bool(changes)
+        field, copy = capture
+        if copy and not callback:
+            copy = _local_copy(copy, _declarator(table))
+        return field in changes and not _copied_before(copy, changes[field])
+
+    for table in writes:
         for obj, copy in repacked.get(table, ()):
-            if not copy or copy.parent.type != 'program' or copy.end_byte > first_write:
+            if affected_by_writes(table, copy):
                 unsafe.add(obj)
     affected = list(unsafe)
     while affected:
@@ -324,11 +369,11 @@ def dispatch_calls(refs, fn, deadline, *, imported=None, callback_refs=None):
             if obj not in unsafe:
                 unsafe.add(obj)
                 affected.append(obj)
-    unsafe.update(writes)
     if callback_refs is not None and not refs.dispatch_limited:
-        callback_refs.extend(ref for ref, obj in callback_uses if obj not in unsafe)
+        callback_refs.extend(ref for ref, obj, capture in callback_uses
+                             if obj not in unsafe and not affected_by_writes(obj, capture, callback=True))
     calls = []
-    for call, (owner, obj, info) in found.items():
+    for call, (owner, obj, info, capture) in found.items():
         if time.monotonic() >= deadline:
             refs.dispatch_limited = True
             break
@@ -336,10 +381,18 @@ def dispatch_calls(refs, fn, deadline, *, imported=None, callback_refs=None):
             info.update(resolution='candidate', reason='unstable_binding')
         elif info['kind'] == 'dynamic':
             fixed = _fixed_key(refs, call, deadline)
+            changes = writes.get(obj, {})
             if fixed is not None:
                 if fixed not in info['keys']:
                     continue
-                info.update(resolution='lexical', key_value=fixed)
+                if fixed in changes:
+                    info.update(resolution='candidate', reason='unstable_binding')
+                else:
+                    info.update(resolution='lexical', key_value=fixed)
+            elif changes:
+                info['unstable_keys'] = list(changes)
+        elif affected_by_writes(obj, capture):
+            info.update(resolution='candidate', reason='unstable_binding')
         calls.append((call, owner, info))
     return sorted(calls, key=lambda row: row[0].start_byte), [
-        (decl, key, obj, obj in unsafe) for decl, key, obj in exports]
+        (decl, key, obj, obj in unsafe or key in writes.get(obj, {})) for decl, key, obj in exports]

@@ -165,12 +165,7 @@ class _Flow:
                 return None
             if ref.start_byte >= self.cutoff and not self.in_loop:
                 if self.track_changes and not scalar and ref.start_byte >= self.call.end_byte:
-                    # An alias or escape can expose any field. A dotted access only
-                    # exposes that property. A primitive argument is already a copy.
-                    member = ref.parent
-                    key = (_text(member.child_by_field_name('property'))
-                           if member.type == 'member_expression' else None)
-                    self.later.setdefault(decl, []).append((key, member))
+                    self.later.setdefault(decl, set()).add(ref)
                 continue
             if any(start <= ref.start_byte < end for start, end in self.inactive):
                 continue
@@ -178,6 +173,33 @@ class _Flow:
                              or self.controls and _guard_read(ref, self.controls)):
                 return None
         return decl
+
+    def _change(self, value, ref):
+        """Track the object actually written, even if only a nested object was passed on."""
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError
+        while value.get('fields'):
+            member = _outer(ref).parent
+            if member.type != 'member_expression':
+                break
+            outer = _outer(member)
+            if outer.parent.type == 'call_expression' and outer.parent.child_by_field_name('function') == outer:
+                # An invoked method can mutate its receiver through this.
+                break
+            key = _text(member.child_by_field_name('property'))
+            if _written(outer):
+                self.pending.setdefault(_object_key(value), set()).add(key)
+                return
+            value, ref = value['fields'].get(key, {}), member
+        # An alias or escape can expose every descendant to mutation.
+        pending = [value]
+        while pending:
+            item = pending.pop()
+            if fields := item.get('fields'):
+                changes = self.pending.setdefault(_object_key(item), set())
+                if None not in changes:
+                    changes.add(None)
+                    pending.extend(fields.values())
 
     def _read(self, node, root, depth=0):
         if time.monotonic() >= self.deadline:
@@ -215,15 +237,9 @@ class _Flow:
                 value = self._read(init, init, depth+1)
             if self.changes and self.suspension is not None and node.start_byte >= self.suspension:
                 value = _after_await(value, self.changes)
-            if value.get('fields') and decl in self.later:
-                for key, member in self.later[decl]:
-                    field = value['fields'].get(key, {})
-                    if 'value' in field and not _written(_outer(member)):
-                        continue
-                    self.pending.setdefault(_object_key(value), set()).add(key)
-                    # A child object may itself be passed as an argument.
-                    if field.get('fields'):
-                        self.pending.setdefault(_object_key(field), set()).add(None)
+            if value.get('fields'):
+                for ref in self.later.get(decl, ()):
+                    self._change(value, ref)
             return value
         elif kind == 'member_expression':
             obj = self._read(node.child_by_field_name('object'), root, depth+1)
@@ -291,6 +307,8 @@ class _Flow:
         if isinstance(value, str) and self.remaining >= 0:
             info['key_value'] = value
             info['resolution'] = 'lexical' if value in info['keys'] else 'excluded'
+            if value in info.get('unstable_keys', ()):
+                info.update(resolution='candidate', reason='unstable_binding')
         elif 'key_value' not in info:
             info['reason'] = 'unknown_key'
 
@@ -350,6 +368,10 @@ class _Flow:
             if certain and decl and not spread:
                 if arg:
                     value = self._read(arg, arguments)
+                    # A later argument can suspend before the callee sees this object.
+                    if self.changes and (callback or self.suspension is not None
+                                         and self.suspension < arguments.end_byte):
+                        value = _after_await(value, self.changes)
                 elif default and not callback:
                     row['default_expression'] = _text(default)
                     # Never resolve a callee default against a caller's scope or byte positions.
@@ -378,7 +400,8 @@ class _Flow:
         # Cache declarations globally for this request, but never share values between paths.
         inputs, flow = {}, []
         self.changes = {}
-        self.track_changes = any(owner in self.scans[file][0].suspensions for file, owner, *_ in steps)
+        self.track_changes = (any(owner in self.scans[file][0].suspensions for file, owner, *_ in steps)
+                              or any(s.get('callback', {}).get('kind') == 'timer' for s in path['sites']))
         certain = path['stop_reason'] != 'candidate'
         for index, step in enumerate(steps):
             if time.monotonic() >= self.deadline:

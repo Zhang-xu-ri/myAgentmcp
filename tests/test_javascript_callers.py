@@ -640,16 +640,31 @@ def test_wrapped_default_function_keeps_its_import_name_in_both_directions(js):
     assert reverse['parameter_flow'] == forward['parameter_flow']
 
 
-def test_one_dynamic_site_for_multiple_wrapped_keys_uses_one_path_slot(js):
+@pytest.mark.parametrize('mutation', ['', '; api.retry = other'])
+def test_one_dynamic_site_for_multiple_wrapped_keys_uses_one_path_slot(js, mutation):
     files = {
         'api.ts': 'export function uploadFile(){}',
-        'service.ts': "import {uploadFile as send} from './api'; export const api={send, retry:send}",
+        'service.ts': "import {uploadFile as send} from './api'; export const api={send, retry:send}" + mutation,
         'page.ts': "import {api} from './service'; function submit(mode){api[mode]()}",
     }
     cross = _cross_context(js, files, max_related=1)['javascript_cross_file_chains']
     [row] = cross['paths']
     assert row['resolution'] == 'candidate' and not cross['truncated']
     assert set(row['sites'][0]['dispatch']['keys']) == {'send', 'retry'}
+
+
+def test_changed_sibling_counts_each_real_call_once(js):
+    cross = _cross_context(js, {
+        'api.ts': 'export function uploadFile(x){}; export const api={retry:uploadFile,send:uploadFile}; api.retry=other',
+        'page.ts': """import {api} from './api'
+function run(key, x){api[key](x)}
+function page(){run('send', 1); run('retry', 2); run('skip', 3)}
+function submit(){const key='send'; api[key](4)}
+function confirm(){api.send(5)}""",
+    })['javascript_cross_file_chains']
+    assert not cross['truncated']
+    assert [(r['functions'][0], r['resolution']) for r in cross['paths']] == [
+        ('page', 'lexical'), ('page', 'candidate'), ('submit', 'lexical'), ('confirm', 'lexical')]
 
 
 def test_imported_receiver_modified_before_reexport_remains_uncertain(js):

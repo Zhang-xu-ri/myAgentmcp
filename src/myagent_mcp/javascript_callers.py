@@ -8,7 +8,7 @@ import time
 from collections import deque
 from itertools import chain, islice
 
-from .javascript_callbacks import async_steps, registration
+from .javascript_callbacks import _outer, _unwrap, async_steps, registration
 from .javascript_dispatch import dispatch_calls, method_target
 from .javascript_flow import CALLABLES
 
@@ -273,18 +273,23 @@ def _binding_scope(ref, scopes):
             return scopes[-1]
 
 
+def _declared_function(decl):
+    if decl.type in _FUNCTIONS:
+        return decl
+    if decl.type == 'variable_declarator':
+        fn = decl.child_by_field_name('value')
+        if fn and fn.type in CALLABLES:
+            return fn
+
+
 def _target(ref, scope, candidate, exact=None):
     decl = ref.parent
     if ref == exact and decl.type in ('import_specifier', 'import_clause'):
         return decl, ref
-    if decl.type in _FUNCTIONS:
-        fn = statement = decl
-    elif decl.type == 'variable_declarator':
-        fn, statement = decl.child_by_field_name('value'), decl.parent
-        if not fn or fn.type not in CALLABLES:
-            return
-    else:
+    fn = _declared_function(decl)
+    if not fn:
         return
+    statement = decl if fn == decl else decl.parent
     if statement.parent.type == 'export_statement':
         statement = statement.parent
     if exact is not None:
@@ -370,8 +375,9 @@ def _scan_references(root, deadline, *, wanted=None, outgoing=False):
             uncertain = True
         if kind in ('method_definition', 'pair') and node.parent.type == 'object':
             key = node.child_by_field_name('name' if kind == 'method_definition' else 'key')
-            method = node if kind == 'method_definition' else node.child_by_field_name('value')
-            if key and key.type in ('property_identifier', 'string') and method and method.type in CALLABLES:
+            method = node if kind == 'method_definition' else _unwrap(node.child_by_field_name('value'))
+            if (key and key.type in ('property_identifier', 'string')
+                    and method and method.type in CALLABLES | {'identifier'}):
                 spelling = key.text[1:-1] if key.type == 'string' else key.text
                 references.methods.setdefault(spelling, []).append(method)
         if kind in ('identifier', 'shorthand_property_identifier_pattern', 'shorthand_property_identifier',
@@ -446,6 +452,8 @@ def _chain_calls(scan, wanted, candidate, deadline, *, exact=None, imported=None
     if (scan and candidate and not exact and not candidate.get('kind') and
             (candidate.get('object_name') or '.' in (candidate.get('qualified_name') or ''))):
         direct = method_target(scan[0], wanted, candidate, exact)
+        if not direct and (candidate.get('object_name') or wanted in scan[0].methods):
+            return None, 'target_not_found'
     if direct:
         status = 'candidate' if scan[1] else 'lexical'
     else:
@@ -456,11 +464,28 @@ def _chain_calls(scan, wanted, candidate, deadline, *, exact=None, imported=None
         direct = method_target(scan[0], wanted, candidate, exact)
         if direct:
             status = 'candidate' if scan[1] else 'lexical'
-    if not direct or target_only:
+    if not direct:
+        return None, status
+    statement, fn, calls = direct
+    # Resolve the body of {upload: send}, but only follow callers of this property.
+    seed = statement if statement.type == 'pair' else fn
+    if statement.type == 'pair' and fn.type == 'identifier':
+        try:
+            uses, groups = scan[0].bindings(fn.text, deadline)
+        except TimeoutError:
+            return None, 'time_or_node_budget'
+        decl = uses.get(fn)
+        if not decl or any(write for _, _, write in groups[decl]):
+            return None, 'target_not_found'
+        body = _declared_function(decl.parent)
+        if not body:
+            return None, 'target_not_found'
+        direct = statement, body, calls
+    if target_only:
         return direct, status
     alias_args = []
     try:
-        calls, exports = dispatch_calls(scan[0], direct[1], deadline, imported=imported, callback_refs=alias_args)
+        calls, exports = dispatch_calls(scan[0], seed, deadline, imported=imported, callback_refs=alias_args)
     except TimeoutError:
         scan[0].dispatch_limited = True
         calls, exports = [], []
@@ -486,8 +511,8 @@ def _caller_label(owner):
     elif parent.type in _FIELDS and parent.child_by_field_name('value') == owner:
         # JavaScript names the field "property", TypeScript uses "name".
         name = parent.child_by_field_name('property') or parent.child_by_field_name('name')
-    elif parent.type == 'pair' and parent.child_by_field_name('value') == owner:
-        name = parent.child_by_field_name('key')
+    elif _outer(owner).parent.type == 'pair':
+        name = _outer(owner).parent.child_by_field_name('key')
     else:
         name = owner.child_by_field_name('name')
     if name and name.type in ('identifier', 'property_identifier'):
@@ -623,7 +648,7 @@ def _chain_caller(owner):
     name = label.text.decode('utf8')
     if owner.type in _FUNCTIONS or owner.parent.type == 'variable_declarator':
         return name, None
-    if owner.type == 'method_definition' or owner.parent.type == 'pair' or owner.parent.type in _FIELDS:
+    if owner.type == 'method_definition' or _outer(owner).parent.type == 'pair' or owner.parent.type in _FIELDS:
         return name, 'member'
     return name, 'unbound_function'
 
@@ -746,7 +771,7 @@ def _caller_chains(scan, path, name, target, cache, deadline, max_depth, max_pat
         ancestors = (*ancestors, (file, fn))
         for source, call, owner, edge, evidence in edges:
             caller, reason = _chain_caller(owner)
-            if reason == 'member' and owner.parent.type in ('object', 'pair'):
+            if reason == 'member' and _outer(owner).parent.type in ('object', 'pair'):
                 reason = None
             site = {'line': call.start_point.row+1, 'column': call.start_point.column, **evidence}
             labels = names

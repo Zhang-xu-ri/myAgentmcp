@@ -475,3 +475,172 @@ function download(flag) {}"""
     [row] = _trace(js, source)['chains']['paths']
     assert row['branch_match'] == 'unknown'
     assert row['parameter_flow'][-1]['arguments'][0]['status'] == 'unknown'
+
+
+@pytest.mark.parametrize('direction', ['incoming', 'outgoing'])
+@pytest.mark.parametrize('update,expected', [
+    ('opts.a.b.flag = true', 'unknown'), ('mutate(opts.a)', 'unknown'),
+    ('const alias = opts; alias.a.b.flag = true', 'unknown'), ('opts.a.b.other = true', 'excluded'),
+    ('opts.a.b.enable()', 'unknown'), ('[opts.a.b.flag] = [true]', 'unknown'),
+    ('({value:opts.a.b.flag} = {value:true})', 'unknown'),
+])
+def test_async_deep_field_is_checked_on_the_forwarded_object(js, direction, update, expected):
+    source = f"""function handleExport() {{
+  const opts = {{a: {{b: {{flag: false, enable: function(){{this.flag=true}}}}}}}}
+  check(opts.a.b);
+  {update}
+}}
+async function check(data) {{ await ready(); if (data.flag) download(data.flag) }}
+function download(flag) {{}}"""
+    target = {'name': 'download' if direction == 'incoming' else 'handleExport'}
+    [row] = _trace(js, source, target=target, direction=direction)['chains']['paths']
+    assert row['branch_match'] == expected
+    assert row['parameter_flow'][0]['arguments'][0]['fields']['flag']['value'] is False
+    assert row['parameter_flow'][-1]['arguments'][0].get('value') is (False if expected == 'excluded' else None)
+
+
+@pytest.mark.parametrize('update', ["opts.a.b.kind = 'upload'", "opts.a.b.change()", "[opts.a.b.kind] = ['upload']"])
+def test_changed_nested_key_does_not_select_the_old_action(js, update):
+    source = """function handleExport() {
+  const opts = {a:{b:{kind:'preview',change:function(){this.kind='upload'}}}}
+  check(opts.a.b);
+""" + update + """
+}
+async function check(data){ await ready(); actions[data.kind]() }
+const actions = {upload: download, preview: preview}
+function download(){}
+function preview(){}"""
+    for name in ('download', 'preview'):
+        [row] = _trace(js, source, direction='incoming', target={'name': name})['chains']['paths']
+        assert row['resolution'] == 'candidate'
+        assert 'key_value' not in row['sites'][-1]['dispatch']
+
+
+@pytest.mark.parametrize('direction', ['incoming', 'outgoing'])
+@pytest.mark.parametrize('timer', ['setTimeout', 'setInterval'])
+@pytest.mark.parametrize('argument,read,expected', [
+    ('opts', 'data.flag', 'unknown'), ('opts.flag', 'data', 'excluded'),
+])
+def test_timer_forwarding_distinguishes_objects_from_copied_values(js, direction, timer, argument, read, expected):
+    source = f"""function handleExport(){{ const opts={{flag:false}}; relay(opts); opts.flag=true }}
+function relay(opts){{ {timer}(check, 10, {argument}) }}
+function check(data){{ if ({read}) download({read}) }}
+function download(flag){{}}"""
+    target = {'name': 'download' if direction == 'incoming' else 'handleExport'}
+    [row] = _trace(js, source, target=target, direction=direction)['chains']['callback_paths']
+    assert row['branch_match'] == expected
+    assert row['sites'][-1]['branch_match'] == expected
+    assert row['parameter_flow'][-1]['arguments'][0].get('value') is (False if expected == 'excluded' else None)
+
+
+@pytest.mark.parametrize('remote', [False, True])
+@pytest.mark.parametrize('update,stable', [
+    ('', True), ('alias.remove = other', True), ("api['remove'] = other", True),
+    ('alias.upload = other', False), ('alias[key] = other', False), ('mutate(alias)', False),
+])
+def test_callback_receiver_alias_checks_the_selected_property(js, tmp_path, remote, update, stable):
+    api = "function uploadFile(){}; export const api = { upload:uploadFile, remove(){} }"
+    if remote:
+        (tmp_path / 'api.ts').write_text(api, encoding='utf8')
+        api = "import {api} from './api'"
+    source = f"""{api}
+function handleExport(task) {{
+  const alias = api
+  {update}
+  const done = alias.upload
+  task.then(done)
+}}"""
+    result = _trace(js, source, packet=SourcePacket(js.workspace, max_chars=4000))
+    group = 'cross_file_chains' if remote else 'chains'
+    paths = result.get(group, {}).get('callback_paths', [])
+    if stable:
+        [row] = paths
+        assert row['functions'] == ['handleExport', 'uploadFile']
+        assert row['resolution'] == 'candidate'
+    else:
+        assert not paths
+        assert any(r['reason'] == 'unstable_callback_binding' for r in result['unresolved'])
+
+
+def test_callback_stability_cache_is_per_property(js):
+    source = """function uploadFile() {}
+function removeFile() {}
+const api = {upload: uploadFile, remove: removeFile}
+api.remove = other
+function handleExport(task) {
+  const stale = api.remove, done = api.upload
+  task.then(stale)
+  task.then(done)
+}"""
+    result = _trace(js, source)
+    [row] = result['chains']['callback_paths']
+    assert row['functions'] == ['handleExport', 'uploadFile']
+    assert any(r['reason'] == 'unstable_callback_binding' for r in result['unresolved'])
+
+
+@pytest.mark.parametrize('args,read,expected', [
+    ('opts, await token()', 'x.flag', 'unknown'), ('opts.flag, await token()', 'x', 'excluded'),
+    ('opts, token()', 'x.flag', 'excluded'),
+])
+def test_suspension_between_arguments_keeps_only_primitive_snapshots(js, args, read, expected):
+    source = f"""function handleExport() {{ const opts={{flag:false}}; check(opts); opts.flag=true }}
+async function check(opts) {{ relay({args}) }}
+function relay(x, token) {{ if ({read}) download({read}) }}
+function download(flag) {{}}"""
+    [row] = _trace(js, source)['chains']['paths']
+    assert row['branch_match'] == expected
+    assert row['parameter_flow'][-1]['arguments'][0].get('value') is (False if expected == 'excluded' else None)
+
+
+@pytest.mark.parametrize('target', [{'qualified_name': 'api.upload'}, {'object_name': 'api'}])
+def test_local_receiver_does_not_hide_module_method(js, target):
+    source = """function upload() { wrong() }
+function wrong() {}
+function save() {}
+export const api = {upload() { save() }}
+function submit() { api.upload() }
+function local() { const api = {upload: wrong}; api.upload() }
+function free() { upload() }"""
+    result = _trace(js, source, target={'name': 'upload', **target}, direction='both')
+    assert [r['name'] for r in result['incoming']['callers']] == ['submit']
+    assert [r['name'] for r in result['outgoing']['callees']] == ['save']
+
+
+@pytest.mark.parametrize('capture', [
+    'const done = api.upload; api.upload = other',
+    'api.retry = other; const done = api.upload',
+])
+@pytest.mark.parametrize('local', [True, False])
+def test_callback_uses_property_at_capture_time(js, capture, local):
+    source = f"""function uploadFile() {{}}
+function other() {{}}
+const api = {{upload:uploadFile, retry:uploadFile}}
+{'' if local else capture}
+function handleExport(task) {{ {capture if local else ''}; task.then(done) }}"""
+    for name, direction in [('handleExport', 'outgoing'), ('uploadFile', 'incoming')]:
+        result = _trace(js, source, target={'name': name}, direction=direction)
+        [row] = result['chains']['callback_paths']
+        assert row['functions'] == ['handleExport', 'uploadFile'] and row['resolution'] == 'candidate'
+
+
+@pytest.mark.parametrize('shared', [True, False])
+@pytest.mark.parametrize('call', ['done(x)', 'const box = {done}; box.done(x)'])
+def test_repeated_capture_after_method_replacement(js, shared, call):
+    create = 'const api = {send: uploadFile}'
+    source = f"""function uploadFile(x) {{ if (x === 'second') report() }}
+function report() {{}}
+function other() {{}}
+{create if shared else ''}
+function submit(x) {{
+  {'' if shared else create}
+  const done = api.send
+  api.send = other
+  {call}
+}}
+function handleExport() {{ submit('first'); submit('second') }}"""
+    rows = _trace(js, source)['chains']['paths']
+    assert len(rows) == 2
+    if shared:
+        assert all(r['resolution'] == 'candidate' and r.get('branch_match') != 'matched' for r in rows)
+    else:
+        assert [r['branch_match'] for r in rows] == ['excluded', 'matched']

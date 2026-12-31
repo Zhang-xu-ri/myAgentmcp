@@ -10,6 +10,12 @@ _TIMERS = {b'setTimeout': 'delay', b'setInterval': 'interval'}
 _ARRAY = {b'map', b'forEach', b'filter', b'find', b'findIndex', b'some', b'every', b'flatMap'}
 
 
+def _unwrap(node):
+    while node and node.type in _WRAPPERS:
+        node = node.named_child(0)
+    return node
+
+
 def _outer(node):
     while node.parent and node.parent.type in _WRAPPERS:
         node = node.parent

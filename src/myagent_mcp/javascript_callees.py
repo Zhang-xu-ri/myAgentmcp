@@ -6,8 +6,8 @@ from myagent.errors import PolicyError
 
 from . import javascript_callers as js
 from .javascript_arguments import _Flow
-from .javascript_callbacks import _WRAPPERS, _outer, async_steps, registration
-from .javascript_dispatch import _fixed_key, _key, _table, _written
+from .javascript_callbacks import _outer, _unwrap, async_steps, registration
+from .javascript_dispatch import _copied_before, _declarator, _fixed_key, _key, _local_copy, _table, _written
 from .javascript_flow import CALLABLES
 from .javascript_import_callers import ImportCallers, _export_counts, _named_exports
 from .javascript_parameters import _items
@@ -31,12 +31,6 @@ def _import_binding(decl):
             if ref == decl:
                 return stmt, key
     raise _Unresolved('unsupported_import')
-
-
-def _unwrap(node):
-    while node and node.type in _WRAPPERS:
-        node = node.named_child(0)
-    return node
 
 
 def _exports(root):
@@ -175,36 +169,56 @@ class _Forward:
             binding.setdefault('reexports', []).append(step)
             key = forwarded
 
-    def binding(self, file, ref, site, member, *, declaration=False):
+    def binding(self, file, ref, site, member, *, declaration=False, copy=None):
         refs, uncertain = self.scans[file]
         uses, groups = refs.bindings(ref.text, self.deadline)
         decl = ref if declaration else uses.get(ref)
         if not decl:
             raise _Unresolved('unresolved_binding')
-        key = file, decl, member
+        # A callback registration remains a candidate even if the receiver is shared.
+        if 'callback' not in site:
+            copy = _local_copy(copy, decl)
+        key = file, decl, member, copy
         if key not in self.unstable:
-            self.unstable[key] = uncertain or self._changed(groups.get(decl, ()), member)
+            self.unstable[key] = uncertain or self._changed(refs, groups.get(decl, ()), member, copy)
         if self.unstable[key]:
             site['resolution'] = 'candidate'
         return decl
 
-    def _changed(self, uses, member):
-        # A receiver may be mutated or escape on either side of an import.
-        for node, _, write in uses:
+    def _changed(self, refs, uses, member, copy):
+        # A write through another name matters only if it can change this member.
+        pending, aliases = list(uses), set()
+        while pending:
             self.check()
+            node, _, write = pending.pop()
             if write:
                 return True
-            if member:
-                parent = _outer(node).parent
-                if parent.type in ('export_statement', 'export_specifier'):
-                    continue
-                if parent.type not in ('subscript_expression', 'member_expression') or _written(_outer(parent)):
+            if member is None:
+                continue
+            value = _outer(node)
+            parent = value.parent
+            if parent.type in ('export_statement', 'export_specifier'):
+                continue
+            if (alias := _declarator(value)) and alias.type == 'identifier':
+                if alias not in aliases:
+                    if len(aliases) >= 64:
+                        return True
+                    aliases.add(alias)
+                    pending.extend(refs.bindings(alias.text, self.deadline)[1].get(alias, ()))
+                continue
+            if (parent.type not in ('subscript_expression', 'member_expression')
+                    or parent.child_by_field_name('object') != value):
+                return True
+            access = _outer(parent)
+            if _written(access) and not _copied_before(copy, access.parent.parent):
+                field = _key(parent.child_by_field_name('property') or parent.child_by_field_name('index'))
+                if field is None or field == member:
                     return True
         return False
 
     def resolve(self, file, expr, call, site):
         """Follow value bindings, never spelling alone. Aliases add no function depth."""
-        key = None
+        key = copy = None
         for _ in range(16):
             self.check()
             expr = _unwrap(expr)
@@ -218,13 +232,16 @@ class _Forward:
                     key = _fixed_key(self.scans[file][0], call, self.deadline)
                 if key is None:
                     raise _Unresolved('dynamic_key')
+                alias = _declarator(expr)
+                copy = alias.parent.parent if alias else None
                 expr = expr.child_by_field_name('object')
                 continue
             if expr.type not in ('identifier', 'shorthand_property_identifier'):
                 break
-            decl = self.binding(file, expr, site, key is not None)
+            decl = self.binding(file, expr, site, key, copy=copy)
             if decl.parent.type in ('import_specifier', 'import_clause'):
-                file, decl = self.imported(file, decl, site, key is not None)
+                copy = None
+                file, decl = self.imported(file, decl, site, key)
                 if decl.type in CALLABLES and key is None:
                     return file, decl
             if decl.parent.type in js._FUNCTIONS and key is None:
@@ -242,7 +259,7 @@ class _Forward:
                         expr = prop.child_by_field_name('value') if prop.type == 'pair' else prop
                         break
                 site['dispatch'] = {'kind': 'member', 'keys': [key], 'resolution': site['resolution']}
-                key = None
+                key = copy = None
         raise _Unresolved('unknown_callee')
 
     def edges(self, file, fn, call, unresolved):

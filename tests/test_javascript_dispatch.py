@@ -209,6 +209,73 @@ function free() {upload()}""", target={'name': 'upload', 'qualified_name': 'api.
     assert [c['name'] for c in result['callers']] == ['submit']
 
 
+@pytest.mark.parametrize('query', [{'line': 2}, {'symbol': 'upload'}])
+@pytest.mark.parametrize('file', ['service.ts', 'src/file.service.ts'])
+def test_method_location_does_not_use_module_name_as_receiver(js, query, file):
+    source = js.workspace.root / file
+    source.parent.mkdir(exist_ok=True)
+    source.write_text("""export const api = {
+  upload(file) { return file }
+}
+function submit() { api.upload('local') }""", encoding='utf8')
+    (js.workspace.root / 'page.ts').write_text(
+        f"import {{api}} from './{file[:-3]}'; function click() {{ api.upload('remote') }}", encoding='utf8')
+    js.index.refresh()
+    js.guard.baseline_fingerprint = js.index.index_fingerprint()
+    for mode in ('source', 'indexed'):
+        evidence = code_context(js, file, mode=mode, **query)['data']['test_evidence']
+        assert [c['name'] for c in evidence.get('javascript_same_file_callers', [])] == ['submit']
+        [row] = evidence['javascript_cross_file_chains']['paths']
+        assert row['functions'] == ['click', 'upload']
+
+
+@pytest.mark.parametrize('member', ['upload(file) { return file }', 'upload: file => file'])
+def test_exported_method_never_matches_an_independent_export(js, member):
+    (js.workspace.root / 'service.ts').write_text(f"""function upload(file) {{}}
+const api = {{ {member} }}
+export {{api, upload}}""", encoding='utf8')
+    (js.workspace.root / 'page.ts').write_text("""import {api, upload as send} from './service'
+function submit() { api.upload('object') }
+function free() { send('plain') }""", encoding='utf8')
+    for query, caller, value in [({'symbol': 'api.upload'}, 'submit', 'object'), ({'line': 1}, 'free', 'plain')]:
+        evidence = code_context(js, 'service.ts', mode='source', **query)['data']['test_evidence']
+        [row] = evidence['javascript_cross_file_chains']['paths']
+        assert row['functions'] == [caller, 'upload']
+        assert row['parameter_flow'][0]['arguments'][0]['value'] == value
+
+
+@pytest.mark.parametrize('definition', [
+    '{ upload(file) { return file } } as const', '{ upload: file => file } as const',
+    '{ upload: send }', '({ upload: send } as const)', '{ upload: (send) }', '{ upload: send as Fn }',
+])
+def test_qualified_query_follows_only_the_requested_property(js, definition):
+    source = f"""function upload(file) {{}}
+function send(file) {{ return file }}
+export const api = {definition}
+const db = {{upload: send}}
+function submit() {{ api.upload('yes') }}
+function wrong() {{ upload('no'); send('no'); db.upload('no') }}"""
+    target = {'name': 'upload', 'qualified_name': 'api.upload'}
+    assert [c['name'] for c in lookup(js, source, target=target)['callers']] == ['submit']
+    (js.workspace.root / 'api.ts').write_text(source, encoding='utf8')
+    js.index.refresh()
+    js.guard.baseline_fingerprint = js.index.index_fingerprint()
+    for mode in ('source', 'indexed'):
+        evidence = code_context(js, 'api.ts', symbol='api.upload', mode=mode)['data']['test_evidence']
+        [row] = evidence['javascript_same_file_chains']['paths']
+        assert row['functions'] == ['submit', 'upload']
+        assert row['parameter_flow'][0]['arguments'][0]['value'] == 'yes'
+
+
+def test_unresolved_property_cannot_fall_back_to_a_bare_function(js):
+    source = """function upload() {}
+const api = {upload: missing}
+function wrong() { upload() }"""
+    target = {'name': 'upload', 'qualified_name': 'api.upload'}
+    result = lookup(js, source, target=target)
+    assert result['status'] == 'target_not_found' and not result['callers']
+
+
 @pytest.mark.parametrize('definition', [
     'export const api = {upload: uploadFile}',
     'const api = {upload: uploadFile}; export {api}',
