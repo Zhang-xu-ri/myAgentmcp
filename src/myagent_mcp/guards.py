@@ -68,7 +68,9 @@ class FreshnessGuard:
             raise StaleIndexError(
                 'index is not ready; use source/patch tools or build the index before indexed queries',
                 {'reason': 'INDEX_NOT_READY', 'index_coverage': coverage, 'index_fingerprint': current,
-                 'available_without_index': ['code_context', 'review_patch_contract', 'verification_status', 'status', 'context', 'task_report', 'memory', 'learn'],
+                 'available_without_index': ['source_question', 'find_symbols', 'find_references',
+                                             'investigate_change_packet', 'code_context', 'review_patch_contract',
+                                             'verification_status', 'status', 'context', 'task_report', 'memory', 'learn'],
                  'retry_without_refresh': False},
             )
         scoped = paths is not None

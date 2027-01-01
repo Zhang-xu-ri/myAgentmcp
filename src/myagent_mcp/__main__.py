@@ -37,8 +37,9 @@ def _parser() -> argparse.ArgumentParser:
                         help='index: preserve checkpoints and resume only source-bound work; --max-files bounds each pass')
     parser.add_argument('--max-file-bytes', type=int,
                         help='index: maximum bytes per source file (default 1000000, maximum 10000000)')
-    parser.add_argument('--no-auto-index', action='store_true',
-                        help='serve: disable the initial background index (default: 1000 files, 15 seconds)')
+    indexing = parser.add_mutually_exclusive_group()
+    indexing.add_argument('--auto-index', action='store_true', help='serve: opt into a bounded initial background build')
+    indexing.add_argument('--no-auto-index', action='store_true', help='serve: source-first startup (default)')
     parser.add_argument('--wire-mode', choices=('dual', 'structured_only', 'content_only'), default=None,
                         help='default dual; use structured_only only if the client exposes structuredContent to the model')
     parser.add_argument('--spec', help='repository-relative JSON probe specification for verify-contract')
@@ -163,8 +164,8 @@ def main() -> None:
         _parser().error('--resume requires index')
     if args.max_file_bytes is not None and (args.command != 'index' or not 1 <= args.max_file_bytes <= 10_000_000):
         _parser().error('--max-file-bytes requires index and a value between 1 and 10000000')
-    if args.no_auto_index and args.command != 'serve':
-        _parser().error('--no-auto-index requires serve')
+    if (args.no_auto_index or args.auto_index) and args.command != 'serve':
+        _parser().error('--auto-index and --no-auto-index require serve')
     if args.wire_mode is not None and args.command not in {'serve', 'client-config', 'ask'}:
         _parser().error('--wire-mode requires serve, ask or client-config')
     fixed_session = None
@@ -395,7 +396,7 @@ def main() -> None:
             if args.wire_mode is not None:
                 os.environ['MYAGENT_MCP_WIRE_MODE'] = args.wire_mode
             run_stdio(args.workspace, args.database, args.data_root, args.task_file,
-                      auto_index=not args.no_auto_index and not fixed_session, fixed_session=fixed_session,
+                      auto_index=args.auto_index and not fixed_session, fixed_session=fixed_session,
                       share_reference_examples=args.share_reference_examples, read_capture=read_capture)
         except Exception as exc:
             # stdout is reserved for MCP JSON-RPC.  A startup diagnostic must

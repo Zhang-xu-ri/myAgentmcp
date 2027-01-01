@@ -64,6 +64,13 @@ def bounded_source_discovery(envelope):
                             wire_budget_omitted=original_count - len(data['symbols']),
                             wire_budget_deferred_bindings=deferred_bindings,
                             wire_budget_omitted_dependency_items=omitted_items)
+        from .retrieval import summary
+        data.update(summary(data.get('search',{}),presentation.get('observed_matches',original_count),len(data['symbols'])))
+        data['has_more'] = bool(data.get('next'))
+        if presentation['wire_budget_omitted']:
+            data['truncated_by'].append('response_bytes')
+        if data['truncated_by']:
+            data['status'] = 'partial'
         used = {row['source_id'] for row in data['symbols']}
         used.update(key for key, source in data['sources'].items() if source.get('role') == 'literal_context')
         used.update(key for row in data['symbols']

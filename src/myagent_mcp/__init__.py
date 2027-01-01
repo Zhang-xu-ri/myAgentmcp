@@ -15,4 +15,4 @@ if (_BUNDLED_SOURCE_ROOT / "myagent").is_dir():
         sys.path.remove(_bundled_text)
     sys.path.insert(0, _bundled_text)
 
-__version__ = "0.1.700b2"
+__version__ = "0.1.700b3"

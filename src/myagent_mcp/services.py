@@ -498,7 +498,8 @@ def find_symbols(engine: Engine, query: str, limit: int = 50, *, mode: str = 'in
                  path_prefix: str | None = None, max_files: int = 400,
                  budget_seconds: float = 2.0,
                  additional_queries: Sequence[str] | None = None,
-                 paths: Sequence[str] | None = None, _declaration_scan: bool = False, _python_hits=None) -> dict[str, Any]:
+                 paths: Sequence[str] | None = None, _declaration_scan: bool = False, _python_hits=None,
+                 _catalog=False) -> dict[str, Any]:
     normalized = _bounded_text(query, name="query")
     raw_extra = _as_seq(additional_queries, name='additional_queries')
     if len(raw_extra) > 3 or not all(isinstance(item, str) for item in raw_extra):
@@ -513,6 +514,14 @@ def find_symbols(engine: Engine, query: str, limit: int = 50, *, mode: str = 'in
     if scoped_paths and path_prefix is not None:
         raise ValueError('paths and path_prefix are mutually exclusive')
     bounded = _limit(limit, name="limit", maximum=500)
+    if mode == 'auto':
+        if not scoped_paths and engine.index_build_status()['state'] in ('idle','partial','complete'):
+            result = find_symbols(engine, normalized, bounded, mode='indexed', path_prefix=path_prefix, additional_queries=extra)
+            if not result.get('error') and result['data'].get('symbols'):
+                return result
+            if result.get('error') and result['error']['code'] != 'STALE_INDEX':
+                return result
+        mode = 'source'
     if mode not in ('indexed', 'source'):
         raise ValueError('mode must be indexed or source')
     if mode == 'indexed':
@@ -589,15 +598,16 @@ def find_symbols(engine: Engine, query: str, limit: int = 50, *, mode: str = 'in
     from .source_symbols import source_symbols
     started = time.monotonic()
     try:
-        with engine.source_lock:
-            data = source_symbols(engine, normalized, limit=bounded, path_prefix=prefix,
-                                  max_files=files, deadline=started + float(budget_seconds),
-                                  additional_queries=extra, paths=scoped_paths, declaration_scan=_declaration_scan,
-                                  python_hits=_python_hits)
-            data['latency_ms'] = round((time.monotonic() - started) * 1000, 3)
-            provenance, meta = provenance_bundle(data)
-            provenance.append({'source': 'current_source'})
-            return ok(data, provenance, provenance_meta=meta)
+        data = source_symbols(engine, normalized, limit=bounded, path_prefix=prefix,
+                              max_files=files, deadline=started + float(budget_seconds),
+                              additional_queries=extra, paths=scoped_paths, declaration_scan=_declaration_scan,
+                              python_hits=_python_hits, catalog=_catalog)
+        data['latency_ms'] = round((time.monotonic() - started) * 1000, 3)
+        if data.get('query_mode') == 'source_catalog':
+            return ok(data, [{'source':'current_source'}])
+        provenance, meta = provenance_bundle(data)
+        provenance.append({'source': 'current_source'})
+        return ok(data, provenance, provenance_meta=meta)
     except StaleIndexError as exc:
         return fail('SOURCE_CHANGED', str(exc), details=exc.details)
     except (ValueError, PolicyError) as exc:
@@ -606,9 +616,14 @@ def find_symbols(engine: Engine, query: str, limit: int = 50, *, mode: str = 'in
         return fail('ENGINE_ERROR', f'{exc.__class__.__name__}: {exc}')
 
 
-def find_references(engine: Engine, symbol: str, limit: int = 100) -> dict[str, Any]:
+def find_references(engine: Engine, symbol: str, limit: int = 100, *, mode='auto', budget_seconds=4.0) -> dict[str, Any]:
     normalized = _bounded_text(symbol, name="symbol")
     bounded = _limit(limit, name="limit", maximum=1000)
+    if mode not in ('source', 'auto', 'indexed') or not 0.1 <= budget_seconds <= 10:
+        raise ValueError('Expected auto, source or indexed and 0.1–10 seconds')
+    from .retrieval import source_references
+    if mode == 'source' or (mode == 'auto' and engine.index_build_status()['state'] == 'running'):
+        return source_references(engine, normalized, bounded, budget_seconds)
     def run() -> dict[str, Any]:
         all_rows = _decorate_relationships(
             engine, engine.index.find_references(normalized, limit=bounded), query_symbol=normalized
@@ -647,7 +662,14 @@ def find_references(engine: Engine, symbol: str, limit: int = 100) -> dict[str, 
                     candidate_scope="Indexed receiver spellings and bounded Python member-value loads in sampled files. Inspect receiver source; these are not proven references to the requested declaration.")
         data["model_summary"] = relation_summary(data)
         return data
-    return guarded_code_intel(engine, run, allow_oversize=True)
+    result = guarded_code_intel(engine, run, allow_oversize=True)
+    if mode == 'auto' and ((result.get('error') or {}).get('code') == 'STALE_INDEX' or
+                           (not result.get('error') and not result['data']['references_total'])):
+        fallback = source_references(engine, normalized, bounded, budget_seconds)
+        if fallback.get('data'):
+            fallback['data']['graph_status'] = 'unavailable' if result.get('error') else 'no_indexed_edges'
+        return fallback
+    return result
 
 
 def relationships(
@@ -2266,17 +2288,18 @@ def investigate_change_packet(
     started = time.monotonic()
     deadline = started + float(budget_seconds)
     if requirement is not None:
-        from .change_discovery import discover_change
+        from .investigation import investigate
         try:
-            data = discover_change(engine.workspace, requirement, max_chars, max_related, deadline,
-                                   paths=paths, symbols=symbols,
-                                   runtime=getattr(getattr(engine, 'index', None), 'tree_sitter', None))
+            data = investigate(engine,requirement,paths,symbols,max_chars,max_related,deadline,response_detail=='full')
             if data.get('next_read') and data.get('completion_site'):
                 from .generation import complete_discovery
                 from .required_preview import attach_readonly_examples
                 complete_discovery(engine, data, max_chars, max_related, deadline)
                 attach_readonly_examples(engine, data)
             if max_related and data.get('next_read'):
+                if not getattr(engine,'read_only_session',False) and data.get('investigation',{}).get('task') in ('repair','change'):
+                    from .verification_plan import investigation_verification
+                    investigation_verification(data,engine.workspace)
                 from .prompt_references import supplement_current
                 target = data['next_read']['arguments']
                 supplement_current(engine, data, target['symbol'], target['path'], seconds=deadline-time.monotonic(),

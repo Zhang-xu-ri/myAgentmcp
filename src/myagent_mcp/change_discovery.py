@@ -59,6 +59,9 @@ _TECH_TERMS = {
     "排序": "sort",
     "回调": "callback",
     "异常": "error",
+    "上传": "upload",
+    "确认": "confirm",
+    "下载": "download",
 }
 
 
@@ -241,7 +244,7 @@ def _catalog(packet, parts, deadline, scan, *, addition=False, paths=(), symbols
 
     def register(path, source):
         try:
-            tree = ast.parse(source)
+            tree = packet.python_tree(path)
         except (SyntaxError, ValueError, RecursionError):
             scan["parse_errors"] += 1
             return
@@ -1202,6 +1205,27 @@ def _requested_completion(intent, path, name, node, definitions):
     return False
 
 
+def _fallthrough(node, lines):
+    """Locate the original continuation after simple mandatory checks, not a safe bypass."""
+    body = node.body[1:] if ast.get_docstring(node, clean=False) is not None else node.body
+    guards = []
+    for stmt in body:
+        if isinstance(stmt, ast.Assert) or (
+            isinstance(stmt, ast.If) and not stmt.orelse and len(stmt.body) == 1
+            and isinstance(stmt.body[0], (ast.Raise, ast.Return))
+        ):
+            guards.append(stmt.lineno)
+            continue
+        if not guards or len(guards) > 8 or not isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.Return)):
+            return None
+        line = lines[stmt.lineno - 1]
+        if (stmt.lineno != stmt.end_lineno or not line[:stmt.col_offset].isspace()
+                or len(line) > 240 or line.encode()[stmt.end_col_offset:].strip()):
+            return None
+        return {'guard_lines': guards, 'continuation_line': stmt.lineno}
+    return None
+
+
 def _collect(packet, data, catalog, limit, deadline, runtime, inventory, *, parameter_queue=None):
     definitions, imports, functions, routes, lookups, mounts, facts, ranked = catalog
     scan = data["scan"]
@@ -1287,6 +1311,10 @@ def _collect(packet, data, catalog, limit, deadline, runtime, inventory, *, para
     )
     if tied == 1 and not entry:
         return
+    if (entry and kind == 'entry_candidate' and packet.snippets[0]['end_line'] >= last
+            and any(c['hint'] == 'preserve' for c in clauses)
+            and (continuation := _fallthrough(node, packet.files[path][1]))):
+        entry['fallthrough'] = continuation
     if (
         entry
         and packet.snippets[0]["end_line"] >= last
@@ -1834,7 +1862,7 @@ def _collect(packet, data, catalog, limit, deadline, runtime, inventory, *, para
         if row and link_paths.get(helper) == path and links[helper] <= packet.snippets[0]["end_line"]:
             row.update(caller_source_id=entry["source_id"], called_at=links[helper])
     if limit and inventory and "." not in name and len(definitions[name]) == 1:
-        for p, stmt, selector, _, assertion, call, start in direct_assertions(
+        for p, stmt, selector, fn, assertion, call, start in direct_assertions(
             packet, path, name, inventory, deadline, _local_nodes, terms, data["intent"]["requirement"]
         ):
             witness = packet.add(p, stmt.lineno, stmt.end_lineno, role="test_import")
@@ -1842,12 +1870,24 @@ def _collect(packet, data, catalog, limit, deadline, runtime, inventory, *, para
                 s["claim_id"] == witness and s["end_line"] >= stmt.end_lineno for s in packet.snippets
             ):
                 break
+            # A single selector often checks several boundary cases in consecutive assertions.
+            end = assertion.end_lineno
+            if isinstance(assertion, ast.Assert):
+                for sibling in fn.body:
+                    if sibling.lineno <= end:
+                        continue
+                    if (not isinstance(sibling, ast.Assert) or sibling.lineno != end + 1
+                            or sibling.end_lineno - start > 14
+                            or not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                                       and n.func.id == call.func.id for n in ast.walk(sibling.test))):
+                        break
+                    end = sibling.end_lineno
             example = cite(
                 "baseline_candidates",
                 "direct_test_assertion" if isinstance(assertion, ast.Assert) else "exception_check_candidate",
                 p,
                 start,
-                assertion.end_lineno,
+                end,
                 at=call.lineno,
                 require_end=assertion.end_lineno,
                 import_source_id=witness,
@@ -2128,6 +2168,20 @@ def change_prompt(data):
         for label, src in data["sources"].items()
     }
     evidence = {**data, "sources": sources}
+    if discovery := data.get('discovery'):
+        # Keep the raw line in paged search. A preloaded prompt already carries
+        # the verified source excerpt, so cite it instead of repeating its text.
+        hits = []
+        for row in discovery['hits']:
+            source_id = next((key for key, source in sources.items()
+                              if source['file_path'] == row['file_path']
+                              and source['line'] <= row['line'] <= source['end_line']
+                              and source['file_hash'] == discovery['file_hashes'][row['file_path']]
+                              and row['text'] in source['text']), None)
+            if source_id:
+                row = {'source_id':source_id, 'line':row['line'], 'terms':row['terms']}
+            hits.append(row)
+        evidence['discovery'] = {**discovery,'hits':hits}
     extension = (
         "The requested path matches a visible registration. Check its method, prefix and behavior "
         "before adding or changing any route. Do not duplicate a registration. "
@@ -2161,7 +2215,8 @@ def change_prompt(data):
 
 
 def discover_change(
-    workspace, requirement, max_chars, max_related, deadline, *, runtime=None, paths=(), symbols=()
+    workspace, requirement, max_chars, max_related, deadline, *, runtime=None, paths=(), symbols=(), packet=None,
+    search_terms=(),
 ):
     parts = _intent(requirement)
     change = " ".join(p["quote"] for p in parts if p["hint"] == "change")
@@ -2181,8 +2236,10 @@ def discover_change(
         "scope": "Python source navigation; client matches are lexical. Hints are not edit instructions. "
         "References do not establish feature presence or absence. Only cited files rechecked.",
     }
-    packet = SourcePacket(workspace, max_chars=max_chars)
+    packet = packet or SourcePacket(workspace, max_chars=max_chars)
     terms = _terms([p for p in parts if p["hint"] == "change"])
+    for term in search_terms:
+        terms.setdefault(term, 18)
     terms.update((s.rsplit(".", 1)[-1], 36) for s in symbols)
     explicit = list(
         dict.fromkeys(t for t in re.findall(r"[a-zA-Z_][a-zA-Z_0-9]*", change) if t.lower() in terms)

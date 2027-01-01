@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import inspect
 import os
 import sqlite3
@@ -97,13 +98,21 @@ class Engine:
         self.affected_job_ttl_seconds = 900.0
         self.affected_job_max_entries = 4
         configured_data_root = data_root or os.environ.get("MYAGENT_MCP_DATA_ROOT")
+        if database is None:
+            cache = os.environ.get('LOCALAPPDATA' if os.name == 'nt' else 'XDG_CACHE_HOME')
+            base = Path(cache) if cache and Path(cache).is_absolute() else Path.home() / '.cache'
+            configured_data_root = configured_data_root or base / 'myagent-mcp'
+            identity = os.path.normcase(str(self.workspace_root)).encode('utf8', 'surrogatepass')
+            database = Path(os.path.abspath(configured_data_root)) / hashlib.sha256(identity).hexdigest() / 'agent.db'
+            if database.resolve().is_relative_to(self.workspace_root):
+                raise PolicyError('Choose a --data-root outside the workspace for the default cache')
         self.data_root = (
             Path(os.path.abspath(configured_data_root))
             if configured_data_root
             else self.workspace_root
         )
         self._external_storage = False
-        requested_database = Path(database) if database is not None else self.workspace_root / ".agent" / "agent.db"
+        requested_database = Path(database)
         if not requested_database.is_absolute():
             requested_database = self.workspace_root / requested_database
         requested_database = Path(os.path.abspath(requested_database))
